@@ -128,7 +128,11 @@ float4 ps_visualfx(VsOut i) : SV_Target {
   float nx, ny, nz, nw, dw, rx, old, r1x_old;
 
   r2 = t1.SampleLevel(s_pt, uv, 0);            // tfetch2D r2, r0.xy, tf1
-  r4.xyz = t0.SampleLevel(s_lin, uv, 0).xyz;   // tfetch2D r4.xyz_, r0.xy, tf0
+  // Scene input: the game's buffer holds sqrt(0.5 x tonemap) and this pass
+  // applies the 1.414 scene multiplier itself (line 7, c253.z); the native
+  // output already folds the uber's 1.41 in (scene_common.hlsli ToneOut),
+  // so undo it here or the chain doubles it (washed-out white).
+  r4.xyz = t0.SampleLevel(s_lin, uv, 0).xyz * (1.0 / 1.41);   // tfetch2D r4.xyz_, r0.xy, tf0
   r3.xyz = t3.SampleLevel(s_lin, uv, 0).xyz;   // tfetch2D r3.xyz_, r0.xy, tf3
 
   // 7: mad r3.xyz_, r4.zxyy, c253.zzzz, r3.zxyy
@@ -300,7 +304,12 @@ float4 ps_dof_down(VsOut i) : SV_Target {
 // from depth + camera rows in c1).
 float4 ps_dof_mb(VsOut i) : SV_Target {
   float4 r0 = i.r0;
-  float4 r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r11 = 0;
+  // r1.xyz = the quad VS's second interpolant (uv.x*c0 + uv.y*c1 + c2 of the
+  // pass's VS rows: the reprojection's uv-dependent columns); only .w is
+  // overwritten by the tf0 fetch at /*7*/. Zeroing it broke gameplay camera
+  // reprojection, causing severe multiple-exposure motion blur.
+  float4 r1 = float4(i.r1.xyz, 0.0);
+  float4 r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r11 = 0;
   float ps = 0;
   float4 c254 = c[254], c255 = c[255];
 
@@ -315,7 +324,7 @@ float4 ps_dof_mb(VsOut i) : SV_Target {
   r2.x = c[2].x * r1.w;
   // /*10*/
   r2.x = max(r2.x, c254.y);
-  // /*11*/ mad r1.xyz_, r2.yyyy, c1.xzyy, r1.xzyy   (r1.xyz==0)
+  // /*11*/ mad r1.xyz_, r2.yyyy, c1.xzyy, r1.xzyy   (r1.xyz = interpolant)
   { float nx = r2.y * c[1].x + r1.x, ny = r2.y * c[1].z + r1.z, nz = r2.y * c[1].y + r1.y; r1.x = nx; r1.y = ny; r1.z = nz; }
   // /*12*/ mad r1.xy__, r1.yyyy, r0.zwww, r1.xzzz
   { float nx = r1.y * r0.z + r1.x, ny = r1.y * r0.w + r1.z; r1.x = nx; r1.y = ny; }
