@@ -481,8 +481,8 @@ float4 ShadePixel(VSOut i) {
         // mirror-sharp glass).
         wn = normalize(vnd_raw.x * kt + vnd_raw.y * kb +
                        wn * max(vnd_raw.z, 0.05));
-        kd = (vnd.x * 0.58 * sign(dot(kt, sh_sun.xyz)) +
-              vnd.y * 0.62 * sign(dot(kb, sh_sun.xyz)) +
+        kd = (vnd.x * 0.58 * AxisSign(dot(kt, sh_sun.xyz)) +
+              vnd.y * 0.62 * AxisSign(dot(kb, sh_sun.xyz)) +
               vnd.z * 0.39) * 2.39562;
       }
       // misc.z = 3 (F12 reflection isolation): force the flat normal.
@@ -532,8 +532,8 @@ float4 ShadePixel(VSOut i) {
           // axes computed above (stored frame when the mesh carries one),
           // built from the pre-mapping geometric normal.
           float3 v56 = fam < 5.5 ? normalize(nt) : nt;
-          kd = (v56.x * 0.58 * sign(dot(kt, sh_sun.xyz)) +
-                v56.y * 0.62 * sign(dot(kb, sh_sun.xyz)) +
+          kd = (v56.x * 0.58 * AxisSign(dot(kt, sh_sun.xyz)) +
+                v56.y * 0.62 * AxisSign(dot(kb, sh_sun.xyz)) +
                 v56.z * 0.39) * 2.39562;
       }
       // Fam 13 has no kd term at all; its body is D^2 * lml * ALPHA,
@@ -678,7 +678,14 @@ float4 ShadePixel(VSOut i) {
   // its x4 linear multiplier), so the clamp maps to min(light, sqrt(s+c8))
   // per channel. A fixed-denominator curve here read pitch-black and
   // double-darkened baked shade.
-  if (sh_misc.y > 0.0 && tint.g == 0.0 && tint.b == 0.0 && misc.x == 0.0) {
+  // Gate: the frame's shadow rows are staged (sh_color.w = shadow-color
+  // luma, set whenever the rows are valid). The CSM enable (sh_misc.y)
+  // only exists on frames where a dynamic caster drew; gating the whole
+  // receive on it dropped the static sun shadow and the clamp for those
+  // single frames (the lit-up flashes). SampleCsmShadowSoft returns 1 while
+  // the CSM is off.
+  if ((sh_misc.y > 0.0 || sh_color.w > 0.0) && tint.g == 0.0 && tint.b == 0.0 &&
+      misc.x == 0.0) {
     // Uncovered positions return 1 and the min-clamp is a no-op there.
     float s = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.0, i.nrm, i.pos.xy),
                   SampleStaticSun(i.rpos + cam_pos.xyz, i.nrm, i.pos.xy));
