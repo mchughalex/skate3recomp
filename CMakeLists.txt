@@ -11,7 +11,7 @@ if(SKATE3_STATIC_MSVC_RUNTIME)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-project(skate3 VERSION 2.0.0 LANGUAGES CXX)
+project(skate3 VERSION 2.1.0 LANGUAGES CXX)
 
 if(WIN32)
     enable_language(RC)
@@ -22,6 +22,22 @@ endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Strip absolute local build paths from __FILE__ and debug strings.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.>"
+        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build>"
+    )
+    if(WIN32)
+        file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _skate3_native_src_dir)
+        file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _skate3_native_bin_dir)
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${_skate3_native_src_dir}=.>"
+            "$<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${_skate3_native_bin_dir}=build>"
+        )
+    endif()
+endif()
 
 include(cmake/Skate3Version.cmake)
 
