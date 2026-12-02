@@ -62,14 +62,17 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     // map = the emulated car).
     float3 vn = cn;
     if (overlay.z > 0.5) {
-      float2 nm = macro.Sample(smp, i.uv).rg * 2.0 - 1.0;
-      float3 dp1 = ddx(i.rpos), dp2 = ddy(i.rpos);
-      float2 du1 = ddx(i.uv), du2 = ddy(i.uv);
-      float3 dp2p = cross(dp2, cn), dp1p = cross(cn, dp1);
-      float3 tt = dp2p * du1.x + dp1p * du2.x;
-      float3 bb = dp2p * du1.y + dp1p * du2.y;
-      float im = rsqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-12));
-      vn = normalize(nm.x * tt * im + nm.y * bb * im +
+      // DXT5nm (overlay.w, from the resolved format) uses AG, the channels
+      // vehicle_defaultPS reads; a DXN map keeps RG.
+      float4 normal_sample = macro.Sample(smp, i.uv);
+      float2 nm = (overlay.w > 0.5 ? normal_sample.ag : normal_sample.rg) * 2.0 - 1.0;
+      // Use the calibrated screen tangent frame every other family uses
+      // (negated U axis, raw V axis): the old unnegated frame ran the map's
+      // x tilt backwards and lit baked panel curvature as dark blotches on
+      // hoods and doors.
+      float3 tt, bb;
+      ScreenTangentFrame(cn, i.rpos, i.uv, tt, bb);
+      vn = normalize(nm.x * tt + nm.y * bb +
                      cn * sqrt(saturate(1.0 - dot(nm, nm))));
     }
     float vndl = saturate(dot(vn, ch_light.xyz));
@@ -81,15 +84,26 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     float fres = pow(1.0 - saturate(dot(vn, vd)), max(ch_light.w, 1.0));
     float3 cube = float3(0.0, 0.0, 0.0);
     if (overlay.y > 0.5) {
-      cube = env_cube.Sample(smp, reflect(-vd, vn)).rgb;
+      // vehicle_defaultPS looks the cube up at (R.x, R.y, -R.z), R =
+      // reflect(-V, N): its reflected eye vector has xy negated (c252.y =
+      // -1), the same lookup convention as the world and water families.
+      float3 rv = reflect(-vd, vn);
+      cube = env_cube.Sample(smp, float3(rv.x, rv.y, -rv.z)).rgb;
       cube *= cube;  // the PS consumes the cube squared (linear space)
     }
     // Gloss = the diffuse alpha SQUARED: the ucode squares the whole
     // diffuse fetch (linear-space decode), alpha included; raw alpha
     // over-specs ~5x and mottles the body panels.
     float gloss = fam < 6.5 ? albedo.a * albedo.a : 1.0;
-    lin = sel * (ch_key.rgb * vndl + ch_amb.rgb) +
-          (spec * ch_sh[0].rgb + cube) * fres * gloss;
+    // vehicle_defaultPS / vehicle_glass_defaultPS shadow direct diffuse and
+    // key specular only (ambient and env reflection stay unshadowed):
+    // shadow = min(CSM x (N.L >= 0), max(world shadow, g_CSMSelfBias.w)).
+    float vehicle_shadow = min(
+        SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, cn, i.pos.xy) *
+            (dot(vn, ch_light.xyz) >= 0.0 ? 1.0 : 0.0),
+        max(SampleStaticSun(i.rpos + cam_pos.xyz, cn, i.pos.xy), ch_misc.z));
+    lin = sel * (ch_key.rgb * vndl * vehicle_shadow + ch_amb.rgb) +
+          (spec * ch_sh[0].rgb * vehicle_shadow + cube) * fres * gloss;
     out_a = ch_misc.x;
   } else if (fam > 3.5) {
     float3 ht = i.hair_tangent, hb = i.tanb.xyz;

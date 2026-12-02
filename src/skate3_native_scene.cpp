@@ -3800,6 +3800,10 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
     for (int c = 0; c < 4; ++c) {
       d[3 * 4 + c] = std::clamp(row(16u, uint32_t(c)), 0.0f, 64.0f);
     }
+    // World-shadow floor g_CSMSelfBias.w (c8.w): vehicle_defaultPS /
+    // vehicle_glass_defaultPS take max(world shadow, c8.w).
+    const float floor_w = row(8u, 3);
+    d[14 * 4 + 2] = floor_w >= 0.0f && floor_w <= 1.0f ? floor_w : 0.0f;
     if (fam == 6) {
       for (int c = 0; c < 3; ++c) {
         d[12 * 4 + c] = std::clamp(row(21u, uint32_t(c)), 0.0f, 4.0f);

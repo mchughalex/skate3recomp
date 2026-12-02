@@ -9746,6 +9746,15 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       // defaults staged above are inert, but overlay.y must not inherit
       // macro_opacity's 1.0 default when no cube resolved.
       constants[45] = cube_tex != &g_r.white_cube ? 1.0f : 0.0f;
+      // overlay.w = the normal map is DXT5nm: x in ALPHA, y in GREEN, the
+      // channels vehicle_defaultPS / vehicle_glass_defaultPS read (tf4.wy).
+      // A two-channel DXN map keeps red/green.
+      xenos::xe_gpu_texture_fetch_t normal_fetch = {};
+      normal_fetch.dword_1 = macro_tex->fetch_words[1];
+      const bool dxt5_normal = item.char_family <= 7 &&
+          macro_tex != &g_r.white &&
+          rex::graphics::GetBaseFormat(normal_fetch.format) == xenos::TextureFormat::k_DXT4_5;
+      constants[47] = dxt5_normal ? 1.0f : 0.0f;
     }
     // misc.x: alpha-blended sub-pass item (1 = transparentenvironment
     // shading, 2 = water branch); fog rides in misc.yzw (ramp) and the
