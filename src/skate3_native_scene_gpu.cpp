@@ -5,6 +5,7 @@
 
 #include "skate3_native_debug_dialog.h"
 #include "skate3_native_scene.h"
+#include "skate3_texture_565.h"
 
 #include "generated/skate3_init.h"
 
@@ -2323,7 +2324,8 @@ bool EnsureGuestCubeTexture(const NativeGuestOutputRenderContext& context, uint8
   const xenos::TextureFormat cube_base_fmt = rex::graphics::GetBaseFormat(info.format);
   const bool rgba_chain =
       (cube_base_fmt == xenos::TextureFormat::k_DXT1 ||
-       cube_base_fmt == xenos::TextureFormat::k_8_8_8_8) &&
+       cube_base_fmt == xenos::TextureFormat::k_8_8_8_8 ||
+       cube_base_fmt == xenos::TextureFormat::k_5_6_5) &&
       width >= 8 && (width & (width - 1)) == 0 && width == height;
   uint32_t mip_levels = 1;
   if (!rgba_chain && info.memory.mip_address != 0 && (width & (width - 1)) == 0 &&
@@ -2464,6 +2466,15 @@ bool EnsureGuestCubeTexture(const NativeGuestOutputRenderContext& context, uint8
               std::memcpy(&rgba[(size_t(by * 4 + r) * width + bx * 4) * 4],
                           px[r * 4], 16);
             }
+          }
+        } else if (cube_base_fmt == xenos::TextureFormat::k_5_6_5) {
+          // Unlike BC1 endpoints, plain Xenos 565 is low-X/high-Z.
+          // Convert to RGBA with the same component ordering as 2D textures
+          // so reflections don't swap red/blue (e.g. blue water -> orange).
+          for (uint32_t x = 0; x < width; ++x) {
+            uint16_t value;
+            std::memcpy(&value, bc_row.data() + size_t(x) * 2, 2);
+            skate3::texture::Decode565(value, &rgba[(size_t(by) * width + x) * 4]);
           }
         } else {
           // k_8_8_8_8: post-endian-swap bytes are already component order
@@ -2636,6 +2647,14 @@ bool EnsureGuestCubeTexture(const NativeGuestOutputRenderContext& context, uint8
                       bytes_per_block);
         }
         SwapGuestEndian(out_row, row_bytes, info.endianness);
+        if (cube_base_fmt == xenos::TextureFormat::k_5_6_5) {
+          for (uint32_t x = 0; x < row_bytes; x += 2) {
+            uint16_t value;
+            std::memcpy(&value, out_row + x, 2);
+            value = skate3::texture::Host565(value);
+            std::memcpy(out_row + x, &value, 2);
+          }
+        }
       }
     }
   }
