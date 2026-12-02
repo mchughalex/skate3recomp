@@ -3481,7 +3481,11 @@ void OnSetScissor(uint8_t* base, uint32_t rect_ptr) {
 // c17 (fixed layout for that shader; verified from recorded PS banks;
 // c16/c17 hold the dark ambient/diffuse hair color pair while other
 // registers carry lighting globals). Used as captured.
-void CaptureHairTint(uint8_t* base, DrawItem& item) {
+void CaptureHairTint(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
+  // Shadow-pass hair draws stage no PS constants (see CaptureCharLighting).
+  if (vs_bank != 0 && BankIsOrtho(base, vs_bank)) {
+    return;
+  }
   const uint32_t ps = g_ps_bank.load(std::memory_order_relaxed);
   if (ps == 0) {
     return;
@@ -3591,7 +3595,15 @@ bool CaptureHallOfMeatState(uint8_t* base, DrawItem& item) {
   return true;
 }
 
-void CaptureCharLighting(uint8_t* base, DrawItem& item) {
+void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
+  // Shadow-pass draws never stage character/vehicle PS rows: every
+  // character, hair and vehicle shadowPS has an EMPTY constant table. During
+  // an ortho (CSM caster) draw the PS bank still holds an earlier draw's
+  // constants (typically another car's), which otherwise validated as THIS
+  // item's paint and poisoned the per-instance caches.
+  if (vs_bank != 0 && BankIsOrtho(base, vs_bank)) {
+    return;
+  }
   if (CaptureHallOfMeatState(base, item)) return;
   if (item.char_family == 0) {
     return;
@@ -3888,7 +3900,9 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item) {
   if (g_char_rows_cache.size() > 4096) {
     g_char_rows_cache.clear();
   }
-  std::memcpy(g_char_rows_cache[item.mesh].data(), local, sizeof(local));
+  CharRowsMesh& cm = g_char_rows_cache[item.mesh];
+  std::memcpy(cm.rows.data(), local, sizeof(local));
+  cm.ctx = item.ctx;
 }
 
 // The game's per-entity spawn/streaming fade. LivingWorld presentation
@@ -4259,9 +4273,9 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
         // ident[] w416/w352 telemetry proves or refutes that live.
         skate3::native_entity::ObserveRopaWorld(base, item.ctx, rows);
         if (item.hair) {
-          CaptureHairTint(base, item);
+          CaptureHairTint(base, item, bank);
         }
-        CaptureCharLighting(base, item);
+        CaptureCharLighting(base, item, bank);
         return true;
       }
       // Implausible or off-clip matrix: the bank belongs to another mesh
@@ -4310,9 +4324,9 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
     item.bones[i] = (f > -1e7f && f < 1e7f) ? f : 0.0f;
   }
   if (item.hair) {
-    CaptureHairTint(base, item);
+    CaptureHairTint(base, item, bank);
   }
-  CaptureCharLighting(base, item);
+  CaptureCharLighting(base, item, bank);
   return true;
 }
 
@@ -5723,43 +5737,36 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   // draw collapsed all clones onto the LAST instance's rows (the teal-vest
   // twins). Pair draw to instance by the bone palette: the draw's VS bank
   // holds the instance's palette, which matches exactly one item's captured
-  // bones.
+  // bones. The WHOLE first affine (3 rows, 12 floats) must match: row 0 alone
+  // only carries x translation, so two same-model cars parked along z stole
+  // each other's paint.
   auto refresh = g_frame_char_refresh.equal_range(key);
   if (refresh.first != refresh.second) {
     const uint32_t pb = BankPaletteBase(base, bank);
-    float row0[4] = {};
-    if (pb != 0) {
-      for (int i = 0; i < 4; ++i) {
-        row0[i] = LoadGuestF32(base, bank + (pb * 4 + uint32_t(i)) * 4);
-      }
-    }
     for (auto it = refresh.first; it != refresh.second; ++it) {
       if (it->second >= g_frame_dynitems.size()) continue;
       DrawItem& d = g_frame_dynitems[it->second];
       if (d.bones.size() >= 4 && pb != 0) {
-        bool match = true;
-        for (int i = 0; i < 4 && match; ++i) {
-          // The refined palette can sit one register past BankPaletteBase
-          // (cloth/morph layouts); compare against both candidate rows.
-          match = std::fabs(d.bones[size_t(i)] - row0[i]) < 1e-4f;
-        }
-        if (!match) {
-          bool match1 = true;
-          for (int i = 0; i < 4 && match1; ++i) {
-            match1 = std::fabs(d.bones[size_t(i)] -
-                               LoadGuestF32(base, bank + ((pb + 1) * 4 + uint32_t(i)) * 4)) <
-                     1e-4f;
+        const size_t n = std::min<size_t>(12, d.bones.size());
+        // The refined palette can sit one register past BankPaletteBase
+        // (cloth/morph layouts); compare against both candidate homes.
+        const auto matches_at = [&](uint32_t reg) {
+          for (size_t i = 0; i < n; ++i) {
+            const float v = LoadGuestF32(base, bank + (reg * 4 + uint32_t(i)) * 4);
+            if (!(std::fabs(d.bones[i] - v) < 1e-4f)) {
+              return false;
+            }
           }
-          match = match1;
-        }
-        if (!match) continue;
+          return true;
+        };
+        if (!matches_at(pb) && !matches_at(pb + 1)) continue;
       }
       if (d.skinned && ActiveHallOfMeatShader(base)) {
         // A generic pre-pass can publish first. Refresh the verified HoM
         // draw's own c7/61-bone palette as well as its per-draw color.
         CaptureSkinnedState(base, bank, 7, d);
       } else {
-        CaptureCharLighting(base, d);
+        CaptureCharLighting(base, d, bank);
       }
     }
   }
@@ -5847,6 +5854,78 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
       return;
     }
     caster_refresh = true;
+  }
+  // Skinned clone disambiguation: same-mesh skinned instances (traffic cars
+  // of one model, a taxi and the sedans sharing its body, pedestrians) share
+  // these buffers, and FIFO pairing breaks whenever the game submits an
+  // instance but culls its draw in this pass (e.g. leaving the view): the
+  // next same-model car's draw otherwise pairs with the waiting car, copying
+  // its pose and paint. Pair by identity via the instance's bone-0 position
+  // (LW sim-tick palette first, else recent cached pose).
+  if (!caster_refresh && oldest->second < g_frame_dynitems.size() &&
+      g_frame_dynitems[oldest->second].skinned) {
+    const uint32_t pb_id = BankPaletteBase(base, bank);
+    if (pb_id != 0) {
+      float nt[2][3];
+      for (uint32_t h = 0; h < 2; ++h) {
+        for (uint32_t r = 0; r < 3; ++r) {
+          nt[h][r] = LoadGuestF32(base, bank + ((pb_id + h + r) * 4 + 3) * 4);
+        }
+      }
+      auto best = range.second;
+      auto first_unknown = range.second;
+      float best_d2 = 1e30f;
+      bool any_known_lw = false;
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second >= g_frame_dynitems.size()) {
+          continue;
+        }
+        const DrawItem& c = g_frame_dynitems[it->second];
+        if (!c.pending || !c.skinned) {
+          continue;
+        }
+        float ex[3];
+        float bound2 = 4.0f;  // 2 m: one sim tick of travel at any car speed
+        bool known = skate3::native_lw::LookupLwBone0(c.ctx, ex);
+        any_known_lw = any_known_lw || known;
+        if (!known && c.ctx != 0) {
+          const auto bit = g_bones_cache_ctx.find(c.ctx);
+          if (bit != g_bones_cache_ctx.end() && bit->second.bones.size() >= 12 &&
+              g_guest_frame - bit->second.frame <= 3) {
+            ex[0] = bit->second.bones[3];
+            ex[1] = bit->second.bones[7];
+            ex[2] = bit->second.bones[11];
+            bound2 = 9.0f;  // up to a few frames old
+            known = true;
+          }
+        }
+        if (!known) {
+          if (first_unknown == range.second || it->second < first_unknown->second) {
+            first_unknown = it;
+          }
+          continue;
+        }
+        for (int h = 0; h < 2; ++h) {
+          const float dx = nt[h][0] - ex[0];
+          const float dy = nt[h][1] - ex[1];
+          const float dz = nt[h][2] - ex[2];
+          const float d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < bound2 && d2 < best_d2) {
+            best_d2 = d2;
+            best = it;
+          }
+        }
+      }
+      if (best != range.second) {
+        oldest = best;
+      } else if (first_unknown != range.second) {
+        oldest = first_unknown;
+      } else if (any_known_lw) {
+        // A living-world vehicle's exact tick position matched none: the car
+        // this draw belongs to was not submitted (the taxi-leaving-view case).
+        return;
+      }
+    }
   }
   // Rigid clone disambiguation: same-mesh piece clones share these buffers,
   // and under batched dispatch (park-editor venues: every capture defers,
@@ -9387,10 +9466,21 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         continue;
       }
       const auto cit = g_char_rows_cache.find(item.mesh);
-      if (cit != g_char_rows_cache.end()) {
-        std::memcpy(item.char_rows, cit->second.data(), sizeof(item.char_rows));
-        g_char_rows_reused.fetch_add(1, std::memory_order_relaxed);
+      if (cit == g_char_rows_cache.end()) {
+        continue;
       }
+      // Pedestrians (stamp tints) and vehicles (paint, glass tint) carry
+      // PER-INSTANCE rows: a model shared by many cars holds whichever car
+      // last validated, and a single instance only means one is visible THIS
+      // frame. Those families take the entry only when it is their own.
+      const bool per_instance_rows = item.char_family == 3 ||
+                                     item.char_family == 6 ||
+                                     item.char_family == 7;
+      if (per_instance_rows && cit->second.ctx != item.ctx) {
+        continue;
+      }
+      std::memcpy(item.char_rows, cit->second.rows.data(), sizeof(item.char_rows));
+      g_char_rows_reused.fetch_add(1, std::memory_order_relaxed);
     }
   }
   // Publish-gap telemetry and fill ("skater flickered invisible for a
