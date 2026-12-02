@@ -71,8 +71,7 @@ Since v2.0.0 the game no longer relies on emulating the Xbox 360 GPU. A native r
 Known issues:
 
 - Occasional texture and asset pop-in or brief flicker while streaming quickly around the map (also present in the emulated renderer)
-- Issues with rendering skater customization options in the edit skater mode (skin, hair, clothing etc.)
-- Hall of Meat currently not rendered properly (missing bone highlights etc.)
+- Some skater customization details in Edit Skater (such as skin tattoos and clothing dirt/scrapes) still differ from the emulated renderer
 - Skate parks and park editing currently have some general visual parity / rendering issues
 
 ## Installing DLC
@@ -305,3 +304,7 @@ needed by this project.
   used by this project.
 - [Xenia](https://github.com/xenia-project/xenia), whose Xbox 360 research and
   tooling have helped the broader recompilation ecosystem.
+
+## License
+
+Released under the [BSD 3-Clause License](LICENSE).
