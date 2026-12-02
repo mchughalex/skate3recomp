@@ -129,22 +129,44 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     }
     out_a = saturate(decal_art.Sample(smp, i.uv2).r * ch_tintB.w);
   } else if (fam > 2.5) {
-    // livingworld pedestrians: the diffuse is a stamp-mask atlas; red
-    // regions recolor with tintA, blue with tintB (judged in linear
-    // space; real-color regions have green above the threshold).
-    // The game's character PSes multiply the key light by the CSM shadow
-    // (tap >= ray = lit); characters are casters themselves, so an extra
-    // receiver bias suppresses self-shadow acne while the body-onto-board
-    // / body-onto-NPC shading survives (the sun-axis depth gap there is
-    // tens of cm). Without this the held skateboard, a big flat surface
-    // that is almost always inside the skater's own shadow, renders
-    // fully sunlit (near-white) against the emulated dark deck.
-    float csm = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, cn, i.pos.xy),
-                    SampleStaticSun(i.rpos + cam_pos.xyz, cn, i.pos.xy));
+    // livingworld pedestrians, exact from livingworld_stamp_defaultPS:
+    // the diffuse is a stamp-mask atlas; red regions recolor with tintA,
+    // blue with tintB (judged in linear space; real-color regions have green
+    // above the threshold). Normal is an RGB tangent-space normal map whose
+    // green channel is also the spec mask (smask = nm.y).
     float3 sel = dlin.g > 0.001225
                      ? dlin
                      : ch_tintA.rgb * dlin.r + ch_tintB.rgb * dlin.b;
-    lin = sel * (ch_key.rgb * ndl * csm + ch_amb.rgb);
+    float3 pn = cn;
+    float smask = 0.0;
+    if (overlay.z > 0.5) {
+      float3 nm = macro.SampleBias(smp, i.uv, misc.y).rgb * 2.0 - 1.0;
+      float3 ptt, pbb;
+      ScreenTangentFrame(cn, i.rpos, i.uv, ptt, pbb);
+      float3 pm = nm.x * ptt + nm.y * pbb + nm.z * cn;
+      pn = dot(pm, pm) > 1e-8 ? normalize(pm) : cn;
+      smask = nm.y;
+    }
+    float pndl_u = dot(pn, ch_light.xyz);
+    float pcsm = SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, cn, i.pos.xy) *
+                 (pndl_u >= 0.0 ? 1.0 : 0.0);
+    float psh = min(pcsm, max(SampleStaticSun(i.rpos + cam_pos.xyz, cn, i.pos.xy),
+                              ch_misc.z));
+    float3 plit = ch_key.rgb * saturate(pndl_u) * psh + ch_amb.rgb;
+    float3 pspec = float3(0.0, 0.0, 0.0);
+    if (ch_ks.w > 0.0) {
+      float fb = 1.0 - saturate(dot(pn, vd));
+      float kfres = pow(max(fb, 1e-6), ch_rim.w);
+      float rfres = pow(max(fb, 1e-6), ch_misc.w);
+      float3 rd = normalize(ch_light.xyz * float3(-1.0, 0.2, -1.0) - vd);
+      plit += ch_rim.rgb * saturate(saturate(dot(pn, rd)) * rfres);
+      float3 kr = ch_light.xyz - 2.0 * pndl_u * pn;
+      float ks = pow(saturate(dot(vd, -kr)), ch_ks.w) * psh;
+      float3 rr = rd - 2.0 * dot(pn, rd) * pn;
+      float rs = pow(saturate(dot(vd, -rr)), ch_rs.w);
+      pspec = saturate((ks * ch_ks.rgb * kfres + rs * ch_rs.rgb * rfres) * smask);
+    }
+    lin = (sel * plit + pspec) * (ch_light.w > 0.25 ? ch_light.w : 1.0);
     // livingworld_stamp_defaultPS ends `max oC0.w, c21.x`: the entity's
     // spawn/distance fade. Only visible when the item is routed to the
     // blended sub-pass (alpha < 1); the opaque pass ignores it.
@@ -179,8 +201,13 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     }
     float vndl_u = dot(vn, ch_light.xyz);
     float vndl = saturate(vndl_u);
-    float csm = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, vn, i.pos.xy),
-                    SampleStaticSun(i.rpos + cam_pos.xyz, vn, i.pos.xy));
+    // ch_amb.b > 0.5 (fam 1 only) = defaultcharacter_light: no shadow receive
+    // and no N.L gate on the key spec (DrawItem::char_noshadow).
+    bool noshadow = fam < 1.5 && ch_amb.b > 0.5;
+    float csm = noshadow
+                    ? 1.0
+                    : min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.012, vn, i.pos.xy),
+                          SampleStaticSun(i.rpos + cam_pos.xyz, vn, i.pos.xy));
     if (ch_tintA.w > 0.0) {
       dlin *= ch_tintA.rgb;
     }
@@ -209,7 +236,7 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
       lit += saturate(rfres * saturate(dot(vn, rd))) * ch_rim.rgb;
       float3 kr = ch_light.xyz - 2.0 * vndl_u * vn;
       float ks = pow(saturate(dot(vd, -kr)), ch_ks.w) * csm *
-                 (vndl_u >= 0.0 ? 1.0 : 0.0);
+                 (vndl_u >= 0.0 || noshadow ? 1.0 : 0.0);
       float3 rr = rd - 2.0 * dot(vn, rd) * vn;
       float rs = pow(saturate(dot(vd, -rr)), ch_rs.w) * rfres;
       float smask = overlay.w > 2.5 ? decal_art.SampleBias(smp, i.uv, misc.y).r

@@ -4723,7 +4723,7 @@ void WarmItemResources(const NativeGuestOutputRenderContext& context, uint8_t* b
   if (REXCVAR_GET(skate3_native_render_scene_macro)) {
     warm_texture(item.macro_tex);
   }
-  if (item.water || item.char_family >= 6 || item.dynobj != 0 ||
+  if (item.water || item.char_family >= 1 || item.dynobj != 0 ||
       (item.env_family >= 1 && item.env_family <= 6)) {
     // v2: fams 1-4 and the dynobj families sample their base normal map
     // per-pixel too.
@@ -4961,7 +4961,7 @@ void ProcessPrewarmEntry(uint8_t* base, const PrewarmEntry& e) {
   if (REXCVAR_GET(skate3_native_render_scene_macro)) {
     stage_texture(item.macro_tex);
   }
-  if (item.water || item.char_family >= 6 || item.dynobj != 0 ||
+  if (item.water || item.char_family >= 1 || item.dynobj != 0 ||
       (item.env_family >= 1 && item.env_family <= 6)) {
     // v2: fams 1-4 and the dynobj families sample their base normal map
     // per-pixel too.
@@ -9353,9 +9353,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         item.macro_tex != 0 && REXCVAR_GET(skate3_native_render_scene_macro)
             ? resolve_texture(item.macro_tex, 2)
             : &g_r.white;
-    if ((item.water || item.char_family >= 6 ||
-         (item.char_family >= 1 && item.char_family <= 5 && item.char_family != 3)) &&
-        item.water_normal != 0) {
+    if ((item.water || item.char_family >= 1) && item.water_normal != 0) {
       // Water rides its ripple normal map in the macro slot (water never
       // carries a macro overlay; overlay.z stays 0 below so the macro
       // composite path never runs). Vehicles do the same with their DXN
@@ -9672,7 +9670,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                              g_r.world_shadow_srv != nullptr && g_r.world_shadow_in_srv;
     if (hair_shadow) constants[47] = 1.0f;
 
-    if (item.char_family >= 1 && item.char_family <= 5 && item.char_family != 3) {
+    if (item.char_family >= 1 && item.char_family <= 5) {
       // misc.y = normal/spec-map LOD bias to the console's 640p-gradient
       // mip (the fam 5/6 cube-bias rationale): at 4K the shader's UV
       // gradients pick ~1.75 mips finer than the game's own render, and

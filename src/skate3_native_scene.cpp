@@ -2143,6 +2143,8 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.decal_art = 0;
   item.hair = false;
   item.char_family = 0;
+  item.char_alpha = false;
+  item.char_noshadow = false;
   item.hair_alpha_tex = 0;
   item.ropa = false;
   item.decal = false;
@@ -2312,6 +2314,7 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               // DrawItem::char_alpha; captured draw order:
               // cac_alpha draws after all opaque CAC, before hair).
               item.char_alpha = std::memcmp(sub, "alpha", 6) == 0;
+              item.char_noshadow = std::memcmp(sub, "default_light", 14) == 0;
             }
             // environment.decal / environment.decal_tileable: graffiti and
             // painted-branding overlay meshes (see DrawItem::decal).
@@ -3788,6 +3791,10 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
     if (item.char_alpha && item.hair_alpha_tex != 0) {
       d[14 * 4 + 2] = 1.0f;
     }
+    // defaultcharacter_light: no shadow receive (see DrawItem::char_noshadow).
+    if (fam == 1 && item.char_noshadow) {
+      d[2 * 4 + 2] = 1.0f;
+    }
   } else if (fam == 3) {
     const float amb = row(19u, 3);
     if (!(amb >= 0.0f && amb < 16.0f)) return;
@@ -3800,6 +3807,40 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
     }
     d[12 * 4 + 3] = 1.0f;
     d[14 * 4 + 0] = std::clamp(row(21u, 0), 0.0f, 1.0f);
+    // livingworld_stamp_defaultPS: material multiplier m_params[0].y (c14.y)
+    // in [0].w, world-shadow floor g_CSMSelfBias.w (c8.w) in [14].z, and the
+    // fam-1/2 rim/spec layout: [15] key spec c16 + power, [16] rim spec c17 +
+    // power, [17] rim light c20 + key fresnel power c15.w, [14].w rim fresnel
+    // power c14.z.
+    const float mult = row(14u, 1);
+    d[3] = mult > 0.25f && mult < 4.0f ? mult : 1.0f;
+    const float floor_w = row(8u, 3);
+    d[14 * 4 + 2] = floor_w >= 0.0f && floor_w <= 1.0f ? floor_w : 0.0f;
+    const float kfres = row(15u, 3);
+    const float rfres = row(14u, 2);
+    float sr[12];
+    bool spec_ok = kfres >= 0.0f && kfres < 512.0f && rfres >= 0.0f && rfres < 512.0f;
+    for (int r = 0; r < 3 && spec_ok; ++r) {
+      const uint32_t src = r == 0 ? 16u : (r == 1 ? 17u : 20u);
+      for (int c = 0; c < 4; ++c) {
+        sr[r * 4 + c] = row(src, uint32_t(c));
+      }
+      for (int c = 0; c < 3; ++c) {
+        spec_ok = spec_ok && sr[r * 4 + c] >= 0.0f && sr[r * 4 + c] < 64.0f;
+      }
+    }
+    spec_ok = spec_ok && sr[3] >= 0.5f && sr[3] < 512.0f && sr[7] >= 0.5f && sr[7] < 512.0f;
+    if (spec_ok) {
+      for (int c = 0; c < 4; ++c) {
+        d[15 * 4 + c] = sr[c];
+        d[16 * 4 + c] = sr[4 + c];
+      }
+      d[17 * 4 + 0] = sr[8];
+      d[17 * 4 + 1] = sr[9];
+      d[17 * 4 + 2] = sr[10];
+      d[17 * 4 + 3] = kfres;
+      d[14 * 4 + 3] = rfres;
+    }
   } else if (fam == 6 || fam == 7) {
     // vehicle.fx body / vehicle_glass.fx windows (row map above). The
     // otherwise-unused SH row 0 carries the phong spec color + power.

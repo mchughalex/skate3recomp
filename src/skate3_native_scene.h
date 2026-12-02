@@ -192,6 +192,9 @@ struct DrawItem {
   // rides the same hair_alpha_tex/decal-slot plumbing (ch_misc.z > 0
   // signals the PS fam-2 branch to take alpha from t4@uv2).
   bool char_alpha = false;
+  // character.default_light (defaultcharacter_light): no shadow receive and
+  // no N.L gate on key specular (signalled via ch_amb.b > 0.5 on fam 1).
+  bool char_noshadow = false;
   // The game submitted this ctx through an ortho (shadow caster-cascade)
   // bank this frame; the game's caster list is PER-PIECE (the CAS trucker
   // hat never enters the shadow passes) and the native atlas pass mirrors
