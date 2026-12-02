@@ -44,6 +44,7 @@
 #include "native/skate3_native_guest_read.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
+#include "native/skate3_native_sheet_twins.h"
 // Offline-compiled SPIR-V for the native shaders (compiled from the HLSL
 // sources with DXC): the Vulkan RHI backend consumes these blobs; the D3D12
 // backend runtime-compiles the embedded HLSL as before.
@@ -1229,39 +1230,8 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
       }
     }
     if (tris.size() >= 2) {
-      std::vector<char> used(tris.size(), 0);
-      size_t twins = 0;
-      for (size_t i = 0; i < tris.size(); ++i) {
-        if (used[i]) {
-          continue;
-        }
-        for (size_t j = i + 1; j < tris.size(); ++j) {
-          if (used[j]) {
-            continue;
-          }
-          const float dx = tris[i].c[0] - tris[j].c[0];
-          const float dy = tris[i].c[1] - tris[j].c[1];
-          const float dz = tris[i].c[2] - tris[j].c[2];
-          const float d2 = dx * dx + dy * dy + dz * dz;
-          // Plane separation along i's normal must be small (back-to-back
-          // sheets); in-plane offset up to the triangle scale (opposite
-          // diagonal splits put twin centroids half a quad apart).
-          const float along = std::fabs(dx * tris[i].n[0] + dy * tris[i].n[1] +
-                                        dz * tris[i].n[2]);
-          const float lat_limit = 0.5f * (tris[i].edge + tris[j].edge);
-          if (along > 0.05f || d2 - along * along > lat_limit * lat_limit) {
-            continue;
-          }
-          const float dot = tris[i].n[0] * tris[j].n[0] + tris[i].n[1] * tris[j].n[1] +
-                            tris[i].n[2] * tris[j].n[2];
-          if (dot < -0.9f) {
-            used[i] = 1;
-            used[j] = 1;
-            twins += 2;
-            break;
-          }
-        }
-      }
+      static thread_local SheetTwinScratch scratch;
+      const size_t twins = CountSheetTwins(tris, scratch);
       // Fully twinned sheets (banners ~100%), OR a meaningful twin patch
       // inside a larger single-sided mesh (harbor sailboats: the twinned
       // SAIL rides a hull/mast mesh at 4-8% twins; the coincident copies
@@ -5669,6 +5639,7 @@ bool YieldForMenus(const NativeGuestOutputRenderContext& context) {
       // records whose meshes survive the transition would keep casting
       // (an entire arriving area sat under the previous map's building
       // shadows). Invalidate the sun map with it.
+      g_r.nsm_sun_candidate = {};
       g_r.static_casters.clear();
       g_r.nsm_dirty = true;
       g_r.static_sun_valid = false;
@@ -6535,15 +6506,13 @@ static void RenderStaticSunMap(const NativeGuestOutputRenderContext& context,
                            sun[2] * g_r.nsm_sun[2];
     if (held_dot < 0.999995f) {
       // The captured axis disagrees with the built one: require it to
-      // persist two consecutive build frames before it can drive a
-      // rebuild; until then keep working along the held axis.
-      static float s_cand[3] = {};
-      static uint64_t s_cand_frame = 0;
-      const float cand_dot =
-          sun[0] * s_cand[0] + sun[1] * s_cand[1] + sun[2] * s_cand[2];
-      const bool confirmed = s_cand_frame + 1 == frame_number && cand_dot > 0.9999f;
-      std::memcpy(s_cand, sun, sizeof(s_cand));
-      s_cand_frame = frame_number;
+      // persist across two distinct fresh guest captures before it can drive a
+      // rebuild; until then keep working along the held axis. A stale row bank
+      // rendered twice is still only ONE capture, and pause previews must not
+      // teach the persistent world map a different light.
+      const bool confirmed = g_r.nsm_sun_candidate.Confirm(
+          sun, scene.shadow_capture_frame,
+          !g_in_menus_frame.load(std::memory_order_relaxed) && scene.shadow_age <= 1);
       if (!confirmed) {
         static std::atomic<uint32_t> s_jump_logs{0};
         const uint32_t n = s_jump_logs.fetch_add(1, std::memory_order_relaxed);
@@ -6554,6 +6523,8 @@ static void RenderStaticSunMap(const NativeGuestOutputRenderContext& context,
         }
         std::memcpy(sun, g_r.nsm_sun, sizeof(sun));
       }
+    } else {
+      g_r.nsm_sun_candidate = {};
     }
   }
   const float zl[3] = {-sun[0], -sun[1], -sun[2]};

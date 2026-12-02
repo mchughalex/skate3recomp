@@ -7,6 +7,7 @@
 // declarations. Render thread only.
 
 #include "skate3_native_scene_state.h"
+#include "native/skate3_native_sun_guard.h"
 
 #include <unordered_set>
 
@@ -930,6 +931,7 @@ struct RendererState {
   // the foliage dapple shimmer).
   float nsm_center[3] = {};
   float nsm_sun[3] = {};
+  SunAxisCandidate nsm_sun_candidate;
   float nsm_built_radius = 0.0f;
   bool nsm_dirty = true;
   uint64_t nsm_rebuild_frame = 0;

@@ -10496,10 +10496,13 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   if (g_shadow_have) {
     std::memcpy(scene.shadow_rows, g_shadow_rows, sizeof(g_shadow_rows));
     scene.shadow_valid = true;
+    scene.shadow_capture_frame = g_shadow_rows_frame;
+    scene.shadow_age =
+        g_guest_frame >= g_shadow_rows_frame ? g_guest_frame - g_shadow_rows_frame : 0;
     // Same freshness pattern as the char CSM biases below: outdoor scenes
     // re-capture every frame, so anything past a couple of seconds means the
     // current venue's environment shader never produces a sane bank.
-    scene.shadow_fresh = g_guest_frame - g_shadow_rows_frame <= 120;
+    scene.shadow_fresh = scene.shadow_age <= 120;
   }
   // Character CSM receive biases (see the header comment): frame-coherent,
   // served while fresh enough that a few capture-less frames don't flap the

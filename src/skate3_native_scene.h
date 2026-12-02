@@ -340,6 +340,8 @@ struct FrameScene {
   // sun-derived features (the native static sun-shadow map) must stand down
   // there instead of shading a sunless interior with an outdoor sun.
   bool shadow_fresh = false;
+  uint64_t shadow_capture_frame = 0;
+  uint64_t shadow_age = 0;
   // Extended to c0..c11: c10.x = scene exposure (2.5), c11.y = the material
   // multiplier (1.0), consumed by the exact world-shading tone chain.
   float shadow_rows[48] = {};
