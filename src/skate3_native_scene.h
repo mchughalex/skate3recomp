@@ -230,8 +230,11 @@ struct DrawItem {
   // 12 = incandescent.default, 13 = environment.reflective_trans
   // (transparentenvironmentreflective: blended glass, alpha sub-pass),
   // 14 = incandescent.backlituvscroll (scrollincandescent: the emissive
-  // time-scrolled LED chyron band).
+  // time-scrolled LED chyron band), 20 = trafficlight.one / .two (signal
+  // lamps whose lit/unlit UV follows FrameScene::traffic_rows).
   uint8_t env_family = 0;
+  // trafficlight.one (1) / trafficlight.two (2) family selector for env_family 20.
+  uint8_t traffic_light = 0;
   // dynamicobject.fx family (movable props: dispensers, dumpsters, benches,
   // cans, ...). 0 = not a dynamic object, 1 = dynamicobject.default,
   // 2 = dynamicobject.alphatest. These are rigid model-space props with per-
@@ -380,6 +383,11 @@ struct FrameScene {
   // Consumed by the fam-14 branch (the scrolling LED chyron).
   bool scroll_valid = false;
   float scroll_rows[2] = {};
+  // trafficlight.one / .two lamp rows: [0..3] = VS c7 (g_TrafficLightsStatus_1/_2,
+  // 0 dark / 2 lit per lamp component), [4] = PS c3.y (m_params[0].y),
+  // [5] = PS c2.x (g_envattributes[2].x exposure).
+  bool traffic_valid[2] = {};
+  float traffic_rows[2][6] = {};
   // dynamicobject.fx frame-global lighting rows, captured from a
   // dynamicobject/alphatestdynamicobject PS bank (debug-path classified):
   // [0..2] sun direction (PS c9), [3] scene exposure (c13.x),

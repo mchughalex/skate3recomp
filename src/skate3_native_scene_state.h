@@ -330,6 +330,10 @@ inline bool g_oceanrefl_frame_done = false;
 inline float g_scroll_rows[2] = {};
 inline bool g_scroll_have = false;
 inline bool g_scroll_frame_done = false;
+// trafficlight.one / .two lamp state rows (see FrameScene::traffic_rows).
+// Guest render thread only.
+inline float g_traffic_rows[2][6] = {};
+inline bool g_traffic_have[2] = {};
 // dynamicobject.fx frame-global lighting rows (see FrameScene::dynobj_rows),
 // captured from a dynamicobject/alphatestdynamicobject PS bank (debug-path
 // classified). Guest render thread only.
@@ -633,6 +637,9 @@ inline std::atomic<uint64_t> g_draws_spline{0};
 // recon recording (grouping the stream by shader / reading blend state).
 inline std::atomic<uint32_t> g_cur_ps_obj{0};
 inline std::atomic<uint32_t> g_cur_vs_obj{0};
+// Traffic light shader family currently bound on PS / VS (0 = none, 1 = one, 2 = two).
+inline std::atomic<uint8_t> g_cur_ps_traffic{0};
+inline std::atomic<uint8_t> g_cur_vs_traffic{0};
 inline std::atomic<uint32_t> g_rs_bank{0};
 inline std::atomic<uint32_t> g_cur_viewport[6];
 inline std::atomic<uint32_t> g_cur_scissor[4];

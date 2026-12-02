@@ -907,9 +907,10 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     // encodings (decalenvironment VS: o0.zw = |uv|; baseenvironment VS:
     // maxs r2.zw = |r4.xy|). Raw signed values sample mirrored atlas cells.
     // Exception: hair meshes, their second texcoord is the strand-alpha
-    // UV, passed RAW by the hair VS (o0.zw = uv, float2), and the ocean,
-    // whose VS passes the lightmap UV raw (Out.UV.zw = In.LM, no abs).
-    if (item.char_family < 4 && item.water_ocean == 0) {
+    // UV, passed RAW by the hair VS (o0.zw = uv, float2), the ocean, whose
+    // VS passes the lightmap UV raw (Out.UV.zw = In.LM, no abs), and traffic
+    // light lamps (fam 20), whose second texcoord is the lit-lamp diffuse UV.
+    if (item.char_family < 4 && item.water_ocean == 0 && item.env_family != 20) {
       dst[v * 14 + 5] = std::fabs(dst[v * 14 + 5]);
       dst[v * 14 + 6] = std::fabs(dst[v * 14 + 6]);
     }
@@ -940,6 +941,20 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     } else {
       dst[v * 14 + 12] = dst[v * 14 + 3];
       dst[v * 14 + 13] = dst[v * 14 + 4];
+    }
+    // Traffic light lamps (fam 20): uv3 carries TEXCOORD0.zw, the lamp's
+    // status lookup (trafficlight VS: index = floor(TEXCOORD0.z * 4)). The
+    // half4 case is already the decode above; a two-component first texcoord
+    // reads z = 0 like the vertex fetch (status x).
+    if (item.env_family == 20) {
+      if (item.uv_fmt == 26) {
+        decode_uv(25, item.uv_offset + 4, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else if (item.uv_fmt == 38) {
+        decode_uv(37, item.uv_offset + 8, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else if (item.uv_fmt != 32) {
+        dst[v * 14 + 12] = 0.0f;
+        dst[v * 14 + 13] = 0.0f;
+      }
     }
     // Vertex normal: k_10_11_11 packed (x 11 bits, y 11 bits, z 10 bits,
     // LSB to MSB, signed). Zero when absent -> derivative face-normal
@@ -9319,7 +9334,10 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         // Fam 14 needs the frame's scroll rows (time + multiplier); the
         // tone chain would multiply by zero without them; the legacy
         // shading covers the capture-less frames.
-        (item.env_family != 14 || scene.scroll_valid)) {
+        (item.env_family != 14 || scene.scroll_valid) &&
+        // Fam 20 (traffic light lamps) needs its family's captured lamp rows.
+        (item.env_family != 20 ||
+         (item.traffic_light != 0 && scene.traffic_valid[item.traffic_light - 1]))) {
       constants[39] = -float(item.env_family);
     }
     // cam_pos.w = -(20 + variant) selects the exact dynamicobject branch
@@ -9774,6 +9792,16 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       constants[48] = ou - std::floor(ou);
       constants[49] = ov - std::floor(ov);
       constants[50] = scene.scroll_rows[1];
+    } else if (item.env_family == 20 && constants[39] < -19.5f) {
+      // Traffic light lamps (fam 20): mat_tint = the game's lamp state for
+      // this lamp's family (vs_main picks the lit or unlit UV from it),
+      // misc.z = m_params[0].y, misc.w = the exposure g_envattributes[2].x.
+      const float* rows = scene.traffic_rows[item.traffic_light - 1];
+      std::memcpy(constants + 40, rows, 4 * sizeof(float));
+      constants[48] = 0.0f;
+      constants[49] = 0.0f;
+      constants[50] = rows[4];
+      constants[51] = rows[5];
     } else if (v2_flags != 0) {
       // misc.z = the v2 material bind flags, misc.w = detailNormalUVScale
       // (opaque fams 1-4 and the dynobj families; see the v2 blocks above).

@@ -150,6 +150,21 @@ VSOut vs_main(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1
   o.uv2 = uv2;
   o.nrm = n;
   o.uv3 = uv3;
+  // Traffic light lamps (fam 20), TrafficLightStateLookup verbatim: a lamp
+  // vertex shows its lit UV (TEXCOORD1, uv2) while component
+  // floor(TEXCOORD0.z * 4) (uv3.x, see DecodeMesh) of the game's lamp state
+  // vector (mat_tint: g_TrafficLightsStatus_1/_2) exceeds 1, else its unlit
+  // UV (TEXCOORD0.xy).
+  if (abs(cam_pos.w + 20.0) < 0.5 && tint.g == 0.0) {
+    int lamp = (int)floor(uv3.x * 4.0);
+    float state = lamp == 0 ? mat_tint.x
+                : lamp == 1 ? mat_tint.y
+                : lamp == 2 ? mat_tint.z
+                : lamp == 3 ? mat_tint.w : 0.0;
+    if (state > 1.0) {
+      o.uv = uv2;
+    }
+  }
   // Stored binormal + handedness from the blend-weight bytes (statics
   // only; skinned items use those bytes for actual weights). w passes
   // RAW: ~0 = no stored frame, ~0.39 = negative handedness, ~0.78 =
@@ -248,7 +263,9 @@ float4 ShadePixel(VSOut i) {
     // it alpha-BLENDS in the sorted sub-pass. Fam 14 (scrollincandescent)
     // never alpha-tests either (its technique sets no test state, and its
     // PS ignores the diffuse alpha entirely).
-    if (cam_pos.w > -12.5 || cam_pos.w < -14.5) {
+    // Fam 14 (scrollincandescent) and fam 20 (trafficlight) never alpha-test.
+    if ((cam_pos.w > -12.5 || cam_pos.w < -14.5) &&
+        abs(cam_pos.w + 20.0) > 0.5) {
       float aref = cam_pos.w < -0.5 ? 0.1176 : 0.35;
       clip(misc.x > 0.0 ? albedo.a * albedo.a - 0.0627 : albedo.a - aref);
     }
@@ -313,6 +330,13 @@ float4 ShadePixel(VSOut i) {
     float3 lin;
     float out_a = 1.0;
     bool reduced_tone = false;
+    if (fam > 19.5 && fam < 20.5) {
+      // trafficlight_one/two_defaultPS (the signal lamps): raw lamp texture
+      // (never linearized) x m_params[0].y (misc.z), world fog, exposure
+      // g_envattributes[2].x (misc.w), tone; alpha = D.a. The VS already
+      // selected the lit or unlit lamp UV.
+      return ToneOut((albedo.rgb * misc.z * fog_a + fog_rgb) * misc.w, albedo.a, false);
+    }
     // Water families (30 flowingwateralpha / 31 ocean /
     // 32 oceanreflection): exact ports in scene_water.hlsli.
     if (fam > 29.5 && fam < 30.5) {

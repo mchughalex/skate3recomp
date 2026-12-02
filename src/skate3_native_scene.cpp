@@ -2158,6 +2158,7 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.water_env = 0;
   item.unlit = false;
   item.env_family = 0;
+  item.traffic_light = 0;
   item.dynobj = 0;
   item.spec_tex = 0;
   item.tint[0] = item.tint[1] = item.tint[2] = item.tint[3] = 0.0f;
@@ -2400,6 +2401,12 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               item.dynobj = 2;
             } else if (is("dynamicobject", 13)) {
               item.dynobj = 1;
+            }
+            // trafficlight.one / .two (signal lamps): family 20, unlit lamp
+            // texture whose lit or unlit UV follows FrameScene::traffic_rows.
+            if (is("trafficlight.one", 17) || is("trafficlight.two", 17)) {
+              item.env_family = 20;
+              item.traffic_light = mat_name[13] == 'o' ? 1 : 2;
             }
           }
           continue;
@@ -3254,19 +3261,20 @@ uint32_t Phase2dFlags() {
 
 
 // Guest render thread only: per-object cached debug-path classifier
-// (same pattern as ClassifySplineShader).
-bool IsCasEditorPs(uint8_t* base, uint32_t obj) {
+// (same pattern as ClassifySplineShader). Returns bit 0 = CAS editor PS,
+// bits 1-2 = traffic light family (1 = one, 2 = two).
+uint8_t ClassifyBoundShader(uint8_t* base, uint32_t obj) {
   if (obj < 0x10000) {
-    return false;
+    return 0;
   }
-  static std::unordered_map<uint32_t, bool> cache;
+  static std::unordered_map<uint32_t, uint8_t> cache;
   auto it = cache.find(obj);
   if (it != cache.end()) {
     return it->second;
   }
   char text[97] = {};
   if (!GuestTryCopy(text, base + obj + 0x54, 96)) {
-    return false;  // not cached: unreadable now may be readable later
+    return 0;  // not cached: unreadable now may be readable later
   }
   text[96] = '\0';
   const char* leaf = std::strrchr(text, '\\');
@@ -3275,11 +3283,15 @@ bool IsCasEditorPs(uint8_t* base, uint32_t obj) {
       std::strstr(leaf, "_nis") != nullptr &&
       (std::strncmp(leaf, "cacstamp_", 9) == 0 || std::strncmp(leaf, "cac_", 4) == 0 ||
        std::strncmp(leaf, "defaultcharacter_", 17) == 0);
+  const uint8_t traffic = std::strncmp(leaf, "trafficlight_one_", 17) == 0   ? 1
+                          : std::strncmp(leaf, "trafficlight_two_", 17) == 0 ? 2
+                                                                             : 0;
+  const uint8_t flags = uint8_t((cas ? 1u : 0u) | (traffic << 1));
   if (cache.size() > 4096) {
     cache.clear();
   }
-  cache.emplace(obj, cas);
-  return cas;
+  cache.emplace(obj, flags);
+  return flags;
 }
 
 void OnSetShader(bool pixel, uint32_t obj) {
@@ -3290,7 +3302,10 @@ void OnSetShader(bool pixel, uint32_t obj) {
   // left the heartbeat dead (the *_nisPS debug paths arrive on the other
   // label), which blackholed the startup-flow editor.
   uint8_t* base = g_guest_base.load(std::memory_order_relaxed);
-  if (base != nullptr && IsCasEditorPs(base, obj)) {
+  const uint8_t flags = base != nullptr ? ClassifyBoundShader(base, obj) : 0;
+  (pixel ? g_cur_ps_traffic : g_cur_vs_traffic)
+      .store(uint8_t(flags >> 1), std::memory_order_relaxed);
+  if ((flags & 1u) != 0) {
     g_cas_ps_last_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count(),
@@ -5756,6 +5771,31 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
     return;  // palette fixup below matches indexed draws only
   }
   const uint64_t key = (uint64_t(cur_ib) << 32) | cur_vb;
+  // Traffic light lamp rows (FrameScene::traffic_rows): VS c7 = lamp state
+  // (0 dark / 2 lit), PS c3.y = m_params[0].y, PS c2.x = exposure.
+  if (flags2d == 0) {
+    uint8_t family = g_cur_vs_traffic.load(std::memory_order_relaxed);
+    if (family == 0) {
+      family = g_cur_ps_traffic.load(std::memory_order_relaxed);
+    }
+    const uint32_t ps_bank = g_ps_bank.load(std::memory_order_relaxed);
+    if (family != 0 && ps_bank != 0) {
+      float rows[6];
+      for (uint32_t i = 0; i < 4; ++i) {
+        rows[i] = LoadGuestF32(base, bank + (7 * 4 + i) * 4);
+      }
+      rows[4] = LoadGuestF32(base, ps_bank + (3 * 4 + 1) * 4);
+      rows[5] = LoadGuestF32(base, ps_bank + (2 * 4 + 0) * 4);
+      bool sane = rows[4] > 0.0f && rows[4] <= 64.0f && rows[5] > 0.01f && rows[5] < 64.0f;
+      for (int i = 0; i < 4 && sane; ++i) {
+        sane = rows[i] >= 0.0f && rows[i] <= 8.0f;
+      }
+      if (sane) {
+        std::memcpy(g_traffic_rows[family - 1], rows, sizeof(rows));
+        g_traffic_have[family - 1] = true;
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(g_palette_mutex);
   // Record this draw's texture fetch slots 3+4 (lightmap + diffuse on the
   // environment families) for the frame-end streamed-artwork diffuse
@@ -10492,6 +10532,15 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   if (g_scroll_have) {
     std::memcpy(scene.scroll_rows, g_scroll_rows, sizeof(scene.scroll_rows));
     scene.scroll_valid = true;
+  }
+  // Traffic lamp rows persist between captures: the state is global and the
+  // lamps are only drawn when the game draws them (which recaptures it).
+  for (int k = 0; k < 2; ++k) {
+    if (g_traffic_have[k]) {
+      std::memcpy(scene.traffic_rows[k], g_traffic_rows[k],
+                  sizeof(scene.traffic_rows[k]));
+      scene.traffic_valid[k] = true;
+    }
   }
   if (g_shadow_have) {
     std::memcpy(scene.shadow_rows, g_shadow_rows, sizeof(g_shadow_rows));
