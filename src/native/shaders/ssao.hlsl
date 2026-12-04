@@ -64,9 +64,11 @@ VSOut vs_main(uint id : SV_VertexID) {
 }
 
 // Device depth -> view-space Z. Row-vector projection with m23 = 1:
-// ndc_z = m22 + m32 / z_view.
+// ndc_z = m22 + m32 / z_view. Handles both reversed-Z (m32 > 0) and
+// forward-Z (m32 < 0).
 float LinearZ(float d) {
-  return clamp(proj.w / min(d - proj.z, -1e-6), 0.05f, 4e5f);
+  float denom = proj.w < 0.0f ? min(d - proj.z, -1e-6f) : max(d - proj.z, 1e-6f);
+  return clamp(proj.w / denom, 0.05f, 4e5f);
 }
 
 float ps_linearize(VSOut i) : SV_Target {

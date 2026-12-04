@@ -2883,7 +2883,11 @@ bool EnsureScenePsoFamily(const NativeGuestOutputRenderContext& context) {
   pso.depth_clip = true;
   pso.depth.test_enable = true;
   pso.depth.write_enable = true;
-  pso.depth.func = nrhi::CompareFunc::kLess;
+  // Reversed-Z (1.0 = near, 0.0 = far) on D32_FLOAT: Skate 3 uses near=0.1m,
+  // far=7700m (77,000:1), where forward-Z float32 precision collapses past
+  // ~50m and causes z-fighting on coplanar storefront signage/banners under
+  // MSAA. GreaterEqual matches Xbox 360's RB_DEPTHCONTROL LEQUAL parity.
+  pso.depth.func = nrhi::CompareFunc::kGreaterEqual;
   pso.rtv_format = scene_fmt;
   pso.dsv_format = nrhi::Format::kD32_FLOAT;
   pso.sample_count = g_r.msaa;
@@ -2921,7 +2925,7 @@ bool EnsureScenePsoFamily(const NativeGuestOutputRenderContext& context) {
   g_r.pso_fade_depth = device->CreateGraphicsPipeline(fade_depth);
   pso.depth.func = nrhi::CompareFunc::kEqual;
   g_r.pso_fade = device->CreateGraphicsPipeline(pso);
-  pso.depth.func = nrhi::CompareFunc::kLess;
+  pso.depth.func = nrhi::CompareFunc::kGreaterEqual;
   // Hair passes: the game draws hair twice with the SAME shader; cull
   // BACK then cull FRONT (cac_hair.xml passes 0/1) so far-side strands
   // never composite over near-side ones (one uncull(ed) blended pass
@@ -2969,7 +2973,7 @@ bool EnsureScenePsoFamily(const NativeGuestOutputRenderContext& context) {
     pso.blend = {};
     pso.depth.test_enable = true;
     pso.depth.write_enable = true;
-    pso.depth.func = nrhi::CompareFunc::kLessEqual;
+    pso.depth.func = nrhi::CompareFunc::kGreaterEqual;
     pso.dsv_format = nrhi::Format::kD32_FLOAT;
     g_r.pso_hom = device->CreateGraphicsPipeline(pso);
   }
@@ -3269,7 +3273,7 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     sp.depth_clip = true;
     sp.depth.test_enable = true;
     sp.depth.write_enable = false;
-    sp.depth.func = nrhi::CompareFunc::kLessEqual;
+    sp.depth.func = nrhi::CompareFunc::kGreaterEqual;
     sp.input_elements = input_spline;
     sp.input_element_count = 3;
     sp.vertex_stride = 28;
@@ -4360,7 +4364,7 @@ bool EnsureOutputSizedTargets(const NativeGuestOutputRenderContext& context) {
     desc.sample_count = g_r.msaa;
     desc.usage = nrhi::kTextureUsageDepthStencil;
     desc.initial_state = nrhi::ResourceState::kDepthWrite;
-    desc.clear_depth = 1.0f;
+    desc.clear_depth = 0.0f;
     g_r.depth = g_r.device->CreateTexture(desc);
     if (g_r.depth == nullptr) {
       g_r.failed = true;
@@ -4475,7 +4479,7 @@ bool EnsureHallOfMeatDepth(const NativeGuestOutputRenderContext& context) {
   desc.sample_count = g_r.msaa;
   desc.usage = nrhi::kTextureUsageDepthStencil;
   desc.initial_state = nrhi::ResourceState::kDepthWrite;
-  desc.clear_depth = 1.0f;
+  desc.clear_depth = 0.0f;
   g_r.hom_depth = context.device->CreateTexture(desc);
   return g_r.hom_depth != nullptr;
 }
@@ -8305,10 +8309,43 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   }
   cmd->ClearRenderTarget(scene_color, clear_color);
   if (use_depth) {
-    cmd->ClearDepth(g_r.depth, 1.0f);
+    cmd->ClearDepth(g_r.depth, 0.0f);
     cmd->SetRenderTargets(scene_color, g_r.depth);
   } else {
     cmd->SetRenderTargets(scene_color, nullptr);
+  }
+
+  // Reversed-Z view-projection in double precision (1.0 = near, 0.0 = far).
+  // For Skate 3's standard perspective matrix (proj[:,3] = [0,0,1,0]), column 3
+  // of scene.view_proj equals column 2 of the view matrix without rounding
+  // loss. Computing column 2 directly as view[:,2] * (1 - m22) + [0,0,0,-m32]
+  // avoids catastrophic cancellation of (clip_w - clip_z) at mid/far distances.
+  double vp_rev[16];
+  for (int i = 0; i < 16; ++i) {
+    vp_rev[i] = double(scene.view_proj[i]);
+  }
+  const float* pr = scene.proj;
+  const bool standard_persp =
+      std::fabs(pr[2]) < 1e-6f && std::fabs(pr[3]) < 1e-6f &&
+      std::fabs(pr[6]) < 1e-6f && std::fabs(pr[7]) < 1e-6f &&
+      std::fabs(pr[11] - 1.0f) < 1e-5f && std::fabs(pr[15]) < 1e-6f;
+  if (standard_persp) {
+    const double rev_m22 = 1.0 - double(pr[10]);
+    const double rev_m32 = -double(pr[14]);
+    for (int r = 0; r < 4; ++r) {
+      vp_rev[r * 4 + 2] =
+          double(scene.view_proj[r * 4 + 3]) * rev_m22 +
+          (r == 3 ? rev_m32 : 0.0);
+    }
+  } else {
+    for (int r = 0; r < 4; ++r) {
+      vp_rev[r * 4 + 2] =
+          double(scene.view_proj[r * 4 + 3]) - double(scene.view_proj[r * 4 + 2]);
+    }
+  }
+  float vp_rev_f[16];
+  for (int i = 0; i < 16; ++i) {
+    vp_rev_f[i] = float(vp_rev[i]);
   }
 
   const nrhi::Viewport viewport{0.0f,
@@ -9215,11 +9252,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     float* mvp = constants + 16;
     for (int r = 0; r < 4; ++r) {
       for (int c = 0; c < 4; ++c) {
-        float sum = 0.0f;
+        double sum = 0.0;
         for (int k = 0; k < 4; ++k) {
-          sum += constants[r * 4 + k] * scene.view_proj[k * 4 + c];
+          sum += double(constants[r * 4 + k]) * vp_rev[k * 4 + c];
         }
-        mvp[r * 4 + c] = sum;
+        mvp[r * 4 + c] = float(sum);
       }
     }
     // Bone palette upload for skinned items; tint.g flags skinning.
@@ -10599,7 +10636,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       EnsureHallOfMeatDepth(context)) {
     // Keep the scene binding layout and its frame CBV live. Only the DSV
     // changes: skeleton depth never contaminates AO, SSR, or photo depth.
-    cmd->ClearDepth(g_r.hom_depth, 1.0f);
+    cmd->ClearDepth(g_r.hom_depth, 0.0f);
     cmd->SetRenderTargets(scene_color, g_r.hom_depth);
     cmd->SetPipeline(g_r.pso_hom);
     scene_pso_bound = g_r.pso_hom;
@@ -10866,10 +10903,10 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       }
       cmd->SetPipeline(s.pass == 1 ? g_r.pso_spline_darken
                                    : g_r.pso_spline_default);
-      // Root constants: the scene's (smoothed) view_proj rows; the verts
+      // Root constants: the scene's reversed-Z view_proj rows; the verts
       // are world-space, then i_intensity as staged (c149).
       float spline_consts[20];
-      std::memcpy(spline_consts, scene.view_proj, sizeof(float) * 16);
+      std::memcpy(spline_consts, vp_rev_f, sizeof(float) * 16);
       std::memcpy(spline_consts + 16, s.consts + 149 * 4, sizeof(float) * 4);
       // intensity.zw = showcase blackout gate (the guest row's unused
       // lanes): z = split x, w = left|right visibility bits. The spline PS
@@ -10917,7 +10954,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                      });
     const float gbuf_clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     cmd->ClearRenderTarget(g_r.ssr_gbuf, gbuf_clear);
-    cmd->ClearDepth(g_r.ssr_gbuf_depth, 1.0f);
+    cmd->ClearDepth(g_r.ssr_gbuf_depth, 0.0f);
     cmd->SetRenderTargets(g_r.ssr_gbuf, g_r.ssr_gbuf_depth);
     cmd->SetViewport(nrhi::Viewport{0.0f, 0.0f, float(g_r.ssr_width),
                                     float(g_r.ssr_height), 0.0f, 1.0f});

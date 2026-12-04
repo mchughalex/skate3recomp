@@ -112,9 +112,11 @@ float3 ToneMapScene(float3 x) {
 }
 
 // Device depth -> view-space Z. Row-vector projection with m23 = 1:
-// ndc_z = m22 + m32 / z_view.
+// ndc_z = m22 + m32 / z_view. Handles both reversed-Z (m32 > 0) and
+// forward-Z (m32 < 0).
 float LinearZ(float d) {
-  return clamp(vp.w / min(d - vp.z, -1e-6), 0.05f, 4e5f);
+  float denom = vp.w < 0.0f ? min(d - vp.z, -1e-6f) : max(d - vp.z, 1e-6f);
+  return clamp(vp.w / denom, 0.05f, 4e5f);
 }
 
 // View-space position from UV + linear Z (|m00|/|m11| make this the SSAO

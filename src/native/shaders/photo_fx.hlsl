@@ -88,6 +88,9 @@ float4 ps_depthpack(VsOut i) : SV_Target {
 #else
   float d = depth_1x.Load(int3(int2(i.pos.xy), 0));
 #endif
+  // Scene depth is reversed-Z (1 = near, 0 = far); restore forward-Z [0, 1]
+  // for the ported console D24S8 DoF/motion-blur shaders.
+  d = saturate(1.0 - d);
   float D = min(floor(d * 16777216.0), 16777215.0);
   float hi = floor(D / 65536.0);
   float mid = floor((D - hi * 65536.0) / 256.0);

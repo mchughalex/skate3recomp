@@ -336,8 +336,8 @@ bool ApplySsaoPass(const NativeGuestOutputRenderContext& context,
   c[4] = std::fabs(pr[0]);  // |m00|: the guest projection's x scale is
                             // negative; AO is mirror-invariant
   c[5] = std::fabs(pr[5]);  // |m11|
-  c[6] = pr[10];            // m22
-  c[7] = pr[14];            // m32
+  c[6] = float(1.0 - double(pr[10]));  // reversed-Z m22
+  c[7] = float(-double(pr[14]));       // reversed-Z m32
   c[8] = float(REXCVAR_GET(skate3_native_render_scene_ssao_radius));
   c[9] = float(REXCVAR_GET(skate3_native_render_scene_ssao_intensity));
   // Distance fade 150..250 view units: fog owns the far field and the
@@ -668,7 +668,7 @@ bool EnsureSsrPipeline(const NativeGuestOutputRenderContext& context) {
     pso.depth_clip = true;
     pso.depth.test_enable = true;
     pso.depth.write_enable = true;
-    pso.depth.func = nrhi::CompareFunc::kLess;
+    pso.depth.func = nrhi::CompareFunc::kGreaterEqual;
     pso.dsv_format = nrhi::Format::kD32_FLOAT;
     pso.rtv_format = nrhi::Format::kR16G16B16A16_FLOAT;
     g_r.pso_ssr_gbuf = device->CreateGraphicsPipeline(pso);
@@ -733,7 +733,7 @@ bool EnsureSsrTargets(const NativeGuestOutputRenderContext& context) {
     dd.format = nrhi::Format::kD32_FLOAT;
     dd.usage = nrhi::kTextureUsageDepthStencil;
     dd.initial_state = nrhi::ResourceState::kDepthWrite;
-    dd.clear_depth = 1.0f;
+    dd.clear_depth = 0.0f;
     g_r.ssr_gbuf_depth = device->CreateTexture(dd);
     if (g_r.ssr_gbuf_depth == nullptr) {
       g_r.ssr_failed = true;
@@ -879,8 +879,8 @@ bool ApplySsrPass(const NativeGuestOutputRenderContext& context,
   c[3] = 1.0f / float(g_r.ssr_height);
   c[4] = std::fabs(pr[0]);
   c[5] = std::fabs(pr[5]);
-  c[6] = pr[10];
-  c[7] = pr[14];
+  c[6] = float(1.0 - double(pr[10]));
+  c[7] = float(-double(pr[14]));
   const float sxs = pr[0] < 0.0f ? -1.0f : 1.0f;
   const float sys = pr[5] < 0.0f ? -1.0f : 1.0f;
   const float inv00 = 1.0f / pr[0];
@@ -1297,8 +1297,8 @@ bool ApplyVolumetricPass(const NativeGuestOutputRenderContext& context,
   if (!lin_ready) {
     c[16] = std::fabs(pr[0]);
     c[17] = std::fabs(pr[5]);
-    c[18] = pr[10];
-    c[19] = pr[14];
+    c[18] = float(1.0 - double(pr[10]));
+    c[19] = float(-double(pr[14]));
     cmd->SetRootConstants(0, 32, c, 0);
     cmd->Barrier(g_r.depth, nrhi::ResourceState::kDepthWrite,
                  nrhi::ResourceState::kPixelShaderResource);
