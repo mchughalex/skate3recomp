@@ -1,6 +1,7 @@
 #include "skate3_demo_path.h"
 
 #include "generated/skate3_init.h"
+#include "skate3_benchmark.h"
 
 #include <atomic>
 #include <chrono>
@@ -73,11 +74,13 @@ std::atomic<bool> g_f10_poll_was_down{false};
 
 bool ProbeEnabled() {
   return rex::cvar::Query<bool>("skate3_demo_path") ||
-         rex::cvar::Query<bool>("skate3_demo_path_probe");
+         rex::cvar::Query<bool>("skate3_demo_path_probe") ||
+         skate3::benchmark::AutoBootRequested();
 }
 
 bool AutomationEnabled() {
-  return rex::cvar::Query<bool>("skate3_demo_path");
+  return rex::cvar::Query<bool>("skate3_demo_path") ||
+         skate3::benchmark::AutoBootRequested();
 }
 
 const char* KnownFrontEndStateName(uint32_t state_id) {

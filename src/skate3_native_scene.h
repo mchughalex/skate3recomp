@@ -526,6 +526,9 @@ inline constexpr const char* kShowcaseOrderDefault =
 
 bool Enabled();
 
+// True once frame-global outdoor shadow rows have been captured.
+bool HasValidShadowRows();
+
 // Host settings-overlay backdrop: while the SDK settings menu is open, run
 // the game's own popup blur chain (FrameScene::ui_blur) over every finished
 // frame; the game issues no popup blur of its own then. The overlay draws

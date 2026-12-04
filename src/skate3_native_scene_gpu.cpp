@@ -3,6 +3,7 @@
 // it through the RHI (D3D12 / Vulkan) into the guest output texture. Shared
 // cross-thread state lives in skate3_native_scene_state.h.
 
+#include "skate3_benchmark.h"
 #include "skate3_native_debug_dialog.h"
 #include "skate3_native_scene.h"
 #include "skate3_texture_565.h"
@@ -8236,7 +8237,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       RenderShadowAtlas(context, scene, bone_region, debug_mode, &shadow_draws);
   cmd->ProfileRegion(nrhi::ProfileStage::kStaticSun);
   RenderStaticSunMap(context, scene, bone_region, debug_mode, frame_number);
-  g_pw_shadow.Add(perf_ns_since(shadow_t0));
+  const uint64_t shadow_ns = perf_ns_since(shadow_t0);
+  g_pw_shadow.Add(shadow_ns);
   cmd->ProfileRegion(nrhi::ProfileStage::kMain);
   // Scene-level flicker probe: the shadow cascade rows (or validity/readiness)
   // returning EXACTLY to the previous-but-one frame's state; hair samples the
@@ -10606,10 +10608,12 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     cmd->SetPipeline(use_depth ? g_r.pso : g_r.pso_nodepth);
     scene_pso_bound = use_depth ? g_r.pso : g_r.pso_nodepth;
   }
-  g_pw_items.Add(perf_ns_since(items_t0));
-  g_pw_pre.Add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   items_t0 - render_t0)
-                   .count()));
+  const uint64_t items_ns = perf_ns_since(items_t0);
+  const uint64_t pre_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       items_t0 - render_t0)
+                                       .count());
+  g_pw_items.Add(items_ns);
+  g_pw_pre.Add(pre_ns);
   const auto mid_t0 = PerfClock::now();
 
   // Guest-texture resolver shared by the spline pass (pre-resolve, in the
@@ -12149,11 +12153,29 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   cmd->FlushBarriers();
   cmd->ProfileRegion(nrhi::ProfileStage::kTail);
 
+  const uint64_t tail_ns =
+      uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   twod_t0 - mid_t0)
+                   .count());
+  const uint64_t render_ns = perf_ns_since(render_t0);
   g_pw_2d.Add(perf_ns_since(twod_t0));
-  g_pw_tail.Add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    twod_t0 - mid_t0)
-                    .count()));
-  g_pw_render.Add(perf_ns_since(render_t0));
+  g_pw_tail.Add(tail_ns);
+  g_pw_render.Add(render_ns);
+  {
+    skate3::benchmark::RenderFrameMetrics bm_metrics;
+    bm_metrics.render_ms = double(render_ns) * 1e-6;
+    bm_metrics.items_ms = double(items_ns) * 1e-6;
+    bm_metrics.shadow_ms = double(shadow_ns) * 1e-6;
+    bm_metrics.pre_ms = double(pre_ns) * 1e-6;
+    bm_metrics.tail_ms = double(tail_ns) * 1e-6;
+    bm_metrics.scene_items = uint32_t(scene.items.size());
+    bm_metrics.drawn_items = drawn;
+    bm_metrics.shadow_draws = shadow_draws;
+    bm_metrics.drawn_2d = drawn_2d;
+    bm_metrics.output_width = context.guest_output_width;
+    bm_metrics.output_height = context.guest_output_height;
+    skate3::benchmark::RecordRenderMetrics(bm_metrics);
+  }
   const uint64_t frames = g_frames_rendered.fetch_add(1) + 1;
   MaybeDumpSceneRing();
   LogFrameStats(scene, frames, drawn, drawn_2d, drawn_spline, shadow_ready,

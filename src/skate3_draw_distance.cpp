@@ -36,6 +36,7 @@
 
 #include "generated/skate3_init.h"
 #include "native/skate3_native_guest_read.h"
+#include "skate3_benchmark.h"
 #include "skate3_demo_path.h"
 #include "skate3_native_scene.h"
 
@@ -323,12 +324,13 @@ extern "C" REX_FUNC(sub_82792900) {
                   LoadGuestF32(base, entity + 520));
     }
   }
-  // Drone camera engaged: recenter the size-cull reference on the flown
-  // position (lanes 0/2 are the camera X/Z the cull job measures distance
-  // from) so world pieces near the drone don't get distance-culled against
-  // the far-away gameplay camera.
+  // Benchmark or drone camera engaged: recenter the size-cull reference on
+  // the overridden camera position (lanes 0/2 are the camera X/Z the cull job
+  // measures distance from) so world pieces near the camera don't get
+  // distance-culled against the far-away gameplay camera.
   float drone[3];
-  if (skate3::native_scene::FreecamGuestPose(drone)) {
+  if (skate3::benchmark::GetCameraOverridePos(drone) ||
+      skate3::native_scene::FreecamGuestPose(drone)) {
     StoreGuestF32(base, entity + 512, drone[0]);
     StoreGuestF32(base, entity + 520, drone[2]);
   }
@@ -697,6 +699,89 @@ extern "C" REX_FUNC(sub_8247DCF0) {
   __imp__sub_8247DCF0(ctx, base);
 }
 
+// tStreamFocus::MoveStreamFocus(tStreamFocus* focus, const Vector4* new_pos, bool force):
+// While benchmark camera takeover is active (and not in loading/frontend),
+// redirect the world (type 0) and detail (type 2) streaming focuses to the
+// benchmark camera position so full-detail chunks, lightmaps, and foliage
+// stream in at every benchmark scene regardless of where the skater stands.
+// Restores the caller's Vector4 immediately so nothing upstream is mutated.
+extern "C" REX_FUNC(sub_8247C100) {
+  const uint32_t focus = ctx.r3.u32;
+  const uint32_t pos_ptr = ctx.r4.u32;
+  uint32_t focus_type = 0xFFFFFFFFu;
+  bool overridden = false;
+  uint8_t saved_pos[16] = {};
+  float bm_pos[3] = {};
+
+  if (PlausibleGuestAddr(focus)) {
+    focus_type = LoadGuestU32(base, focus + 32);
+    if ((focus_type == 0 || focus_type == 2) && PlausibleGuestAddr(pos_ptr) &&
+        !skate3::native_scene::LoadingOrFrontendActive() &&
+        skate3::benchmark::GetCameraOverridePos(bm_pos)) {
+      std::memcpy(saved_pos, base + pos_ptr, 16);
+      StoreGuestF32(base, pos_ptr + 0, bm_pos[0]);
+      StoreGuestF32(base, pos_ptr + 4, bm_pos[1]);
+      StoreGuestF32(base, pos_ptr + 8, bm_pos[2]);
+      StoreGuestF32(base, pos_ptr + 12, 1.0f);
+      overridden = true;
+    }
+  }
+
+  __imp__sub_8247C100(ctx, base);
+
+  if (overridden) {
+    std::memcpy(base + pos_ptr, saved_pos, 16);
+  }
+  if ((focus_type == 0 || focus_type == 2) && PlausibleGuestAddr(focus)) {
+    skate3::benchmark::ReportStreamFocusStatus(
+        focus_type, LoadGuestU32(base, focus + 336),
+        LoadGuestU32(base, focus + 340), LoadGuestF32(base, focus + 0),
+        LoadGuestF32(base, focus + 4), LoadGuestF32(base, focus + 8));
+  }
+}
+
+// Sk8::LivingWorld::CensusMan::EvaluateCensus(const Vector3& pos, const Vector3& vel, bool):
+// While benchmark camera takeover is active, redirect the LivingWorld census
+// origin (r4) to the benchmark camera position and zero the look-ahead velocity
+// (r5) so pedestrians, traffic vehicles, and dynamic props spawn and cull
+// around the active benchmark scene rather than the skater at spawn.
+extern "C" REX_FUNC(sub_826B71F0) {
+  const uint32_t pos_ptr = ctx.r4.u32;
+  const uint32_t vel_ptr = ctx.r5.u32;
+  bool overridden = false;
+  uint8_t saved_pos[16] = {};
+  uint8_t saved_vel[16] = {};
+  float bm_pos[3] = {};
+
+  if (PlausibleGuestAddr(pos_ptr) && PlausibleGuestAddr(vel_ptr) &&
+      !skate3::native_scene::LoadingOrFrontendActive() &&
+      skate3::benchmark::GetCameraOverridePos(bm_pos)) {
+    std::memcpy(saved_pos, base + pos_ptr, 16);
+    std::memcpy(saved_vel, base + vel_ptr, 16);
+    StoreGuestF32(base, pos_ptr + 0, bm_pos[0]);
+    StoreGuestF32(base, pos_ptr + 4, bm_pos[1]);
+    StoreGuestF32(base, pos_ptr + 8, bm_pos[2]);
+    StoreGuestF32(base, pos_ptr + 12, 0.0f);
+    StoreGuestF32(base, vel_ptr + 0, 0.0f);
+    StoreGuestF32(base, vel_ptr + 4, 0.0f);
+    StoreGuestF32(base, vel_ptr + 8, 0.0f);
+    StoreGuestF32(base, vel_ptr + 12, 0.0f);
+    overridden = true;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+      REXLOG_INFO(
+          "benchmark: LivingWorld CensusMan::EvaluateCensus override active");
+    }
+  }
+
+  __imp__sub_826B71F0(ctx, base);
+
+  if (overridden) {
+    std::memcpy(base + pos_ptr, saved_pos, 16);
+    std::memcpy(base + vel_ptr, saved_vel, 16);
+  }
+}
+
 // Load/unload COMPLETION (the moment the streamed collection is swapped in
 // or out of the world, including the ProxyWorld high/proxy exchange): this,
 // not the request above, is when a streaming pop becomes visible.
@@ -737,4 +822,100 @@ extern "C" REX_FUNC(sub_827E1AD8) {
     }
   }
   EnsureCullThresholdScaled(base, LoadGuestU32(base, view + 8));
+}
+
+// Sk8::GameModule::DoGameUpdate: runs on the main simulation thread once per
+// frame. Reports the active world/district key to the benchmark controller and
+// dispatches cross-district world switches through cTeleportManager
+// (sub_828646E0) on the guest thread with a clean stack frame.
+extern "C" REX_FUNC(sub_826D7A88) {
+  __imp__sub_826D7A88(ctx, base);
+
+  constexpr uint32_t kGameInfoAddr = 0x830B7AE8u;
+  const uint64_t cur_world = LoadGuestU64(base, kGameInfoAddr + 40);
+  char loc_buf[64] = {};
+  skate3::native_scene::GuestTryCopy(loc_buf, base + kGameInfoAddr + 64, 63);
+  skate3::benchmark::ReportCurrentWorld(cur_world, loc_buf);
+
+  if (rex::kernel::guest_presence::GameplayContextValue() != 1 ||
+      skate3::native_scene::LoadingOrFrontendActive()) {
+    return;
+  }
+
+  skate3::benchmark::WorldSwitchRequest req;
+  if (!skate3::benchmark::ConsumeWorldSwitchRequest(req)) {
+    return;
+  }
+
+  const uint32_t game_mgr = LoadGuestU32(base, 0x830CFD94u);
+  const uint32_t tp_mgr =
+      PlausibleGuestAddr(game_mgr) ? LoadGuestU32(base, game_mgr + 264) : 0;
+  if (!PlausibleGuestAddr(tp_mgr) || req.world_key == 0 ||
+      !PlausibleGuestAddr(ctx.r1.u32)) {
+    REXLOG_WARN(
+        "benchmark: cannot dispatch world switch to 0x{:016X} "
+        "(game_mgr=0x{:08X} tp_mgr=0x{:08X})",
+        req.world_key, game_mgr, tp_mgr);
+    return;
+  }
+
+  // Stage world_key, tLocationID (char* ptr), Matrix44Affine, and locator
+  // string on temporary guest stack space below r1. When a locator name is
+  // provided, call cTeleportManager::TeleportLocalToWorldLocation(world_key,
+  // tLocationID, false, true) (sub_82864628) so cLocationManager resolves the
+  // district's real authored ground spawn transform from global_locators;
+  // otherwise fall back to sub_828646E0 with the explicit Matrix44Affine.
+  const PPCContext saved_ctx = ctx;
+  const uint32_t scratch = (ctx.r1.u32 - 256u) & ~0xFu;
+  const uint32_t key_addr = scratch + 0u;
+  const uint32_t loc_id_addr = scratch + 8u;
+  const uint32_t mat_addr = scratch + 16u;
+  const uint32_t loc_addr = scratch + 80u;
+
+  const uint64_t key_be = __builtin_bswap64(req.world_key);
+  std::memcpy(base + key_addr, &key_be, sizeof(key_be));
+
+  const size_t max_loc = 127u;
+  const size_t copy_len = std::min(req.locator.size(), max_loc);
+  if (copy_len > 0) {
+    std::memcpy(base + loc_addr, req.locator.data(), copy_len);
+  }
+  base[loc_addr + copy_len] = 0;
+  StoreGuestU32(base, loc_id_addr, loc_addr);
+
+  ctx.r1.u32 = scratch - 128u;
+  if (copy_len > 0) {
+    ctx.r3.u64 = tp_mgr;
+    ctx.r4.u64 = key_addr;
+    ctx.r5.u64 = loc_id_addr;
+    ctx.r6.u64 = 0;
+    ctx.r7.u64 = 1;
+    REXLOG_INFO(
+        "benchmark: dispatching cTeleportManager::TeleportLocalToWorldLocation "
+        "-> 0x{:016X} loc='{}'",
+        req.world_key, req.locator);
+    sub_82864628(ctx, base);
+  } else {
+    const float mat[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        req.pos[0], req.pos[1], req.pos[2], 1.0f,
+    };
+    for (int i = 0; i < 16; ++i) {
+      StoreGuestF32(base, mat_addr + uint32_t(i) * 4u, mat[i]);
+    }
+    ctx.r3.u64 = tp_mgr;
+    ctx.r4.u64 = key_addr;
+    ctx.r5.u64 = loc_addr;
+    ctx.r6.u64 = mat_addr;
+    ctx.r7.u64 = 0;
+    ctx.r8.u64 = 1;
+    REXLOG_INFO(
+        "benchmark: dispatching cTeleportManager world switch (raw pos) "
+        "-> 0x{:016X} pos=({:.1f}, {:.1f}, {:.1f})",
+        req.world_key, req.pos[0], req.pos[1], req.pos[2]);
+    sub_828646E0(ctx, base);
+  }
+  ctx = saved_ctx;
 }

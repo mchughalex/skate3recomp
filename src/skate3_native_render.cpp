@@ -5,6 +5,7 @@
 #include "native/skate3_native_guest_read.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
+#include "skate3_benchmark.h"
 #include "skate3_native_scene.h"
 
 #include "generated/skate3_init.h"
@@ -304,6 +305,8 @@ void OnFrameEnd(uint8_t* base) {
   const auto bd_build0 = Clock::now();
   skate3::native_scene::BuildFrameScene(base, g_current_frame.data(),
                                         g_current_frame.size());
+  skate3::benchmark::OnGuestFrame(g_frame_index, mesh_count,
+                                  skate3::native_scene::HasValidShadowRows());
   if (emu_profile) {
     const double bns = std::chrono::duration<double, std::nano>(Clock::now() -
                                                                 bd_build0)

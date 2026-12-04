@@ -5,6 +5,7 @@
 // skate3_native_scene_state.h.
 
 #include "skate3_native_scene.h"
+#include "skate3_benchmark.h"
 #include "skate3_freecam_input.h"
 
 #include "generated/skate3_init.h"
@@ -2722,6 +2723,8 @@ bool BuildItemGeometry(uint8_t* base, uint32_t ctx, DrawItem& item) {
 }  // namespace
 
 bool Enabled() { return SceneEnabled(); }
+
+bool HasValidShadowRows() { return g_shadow_have; }
 
 void SetSettingsMenuBlur(bool enabled) {
   g_settings_menu_blur.store(enabled, std::memory_order_relaxed);
@@ -6746,6 +6749,7 @@ bool UpdateFreecam(FrameScene& scene, const float cam_view[16], double now) {
     }
   }
   std::memcpy(scene.cam_pos, posf, sizeof(posf));
+  skate3::benchmark::ObserveLivePose(posf, fc.yaw, fc.pitch, fc.zoom);
   return true;
 }
 
@@ -10145,6 +10149,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   // pose with a host-clock-interpolated one so panning is smooth at render
   // rate. All consumers (items, sky follow, sorting, outline) use the
   // smoothed pose coherently.
+  // Always publish the main ViewCamera for guest-camera takeover (freecam
+  // and benchmark) even when camera smoothing is disabled.
+  if (viewcam != 0) {
+    g_sampler_viewcam.store(viewcam, std::memory_order_relaxed);
+  }
   if (REXCVAR_GET(skate3_native_render_scene_smooth_camera)) {
     // Publish the ViewCamera for the ~1 kHz sampler thread and make sure it
     // runs (see CamSamplerLoop).
@@ -10497,13 +10506,18 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
   }
 
-  // Drone / free-fly camera (skate3_native_render_scene_freecam, End key):
-  // runs after the smoothing and synthetic-pan blocks so the flown pose
-  // wins while engaged. No draw-item union here; the SetViewMatrix
-  // override hands the flown pose to the game, whose own culling then
-  // submits exactly what the drone sees (statics AND animated entities).
-  UpdateFreecam(scene, cam_view,
-                std::chrono::duration<double>(build_t0.time_since_epoch()).count());
+  // Benchmark camera takes priority over interactive freecam; when inactive,
+  // it still records the live guest camera pose for F12 scene authoring.
+  const double cam_now_s =
+      std::chrono::duration<double>(build_t0.time_since_epoch()).count();
+  if (!skate3::benchmark::UpdateSceneCamera(scene, cam_view, cam_now_s)) {
+    // Drone / free-fly camera (skate3_native_render_scene_freecam, End key):
+    // runs after the smoothing and synthetic-pan blocks so the flown pose
+    // wins while engaged. No draw-item union here; the SetViewMatrix
+    // override hands the flown pose to the game, whose own culling then
+    // submits exactly what the drone sees (statics AND animated entities).
+    UpdateFreecam(scene, cam_view, cam_now_s);
+  }
 
   // Hor+ ultrawide: widen the published camera to the wide output aspect.
   // Applied after every camera override (smoothing, synthetic pan, freecam)
@@ -10936,22 +10950,109 @@ extern "C" REX_FUNC(sub_82802A00) {
   namespace ns = skate3::native_scene;
   const uint32_t cam = ctx.r3.u32;
   const uint32_t mtx = ctx.r4.u32;
-  if (ns::g_freecam_guest_active.load(std::memory_order_acquire) != 0 &&
-      mtx != 0 &&
-      cam == ns::g_sampler_viewcam.load(std::memory_order_relaxed)) {
+  uint32_t main_cam = ns::g_sampler_viewcam.load(std::memory_order_relaxed);
+  // If started directly in Emulated mode (BuildFrameScene inactive), detect
+  // the main perspective ViewCamera from its stored projection matrix (+0x60).
+  if (main_cam == 0 && cam >= 0x10000 && mtx >= 0x10000) {
+    float m00 = 0.0f, m11 = 0.0f, m23 = 0.0f;
+    uint32_t r0 = 0, r5 = 0, r11 = 0;
+    if (ns::GuestTryCopy(&r0, base + cam + 0x60 + 0, 4) &&
+        ns::GuestTryCopy(&r5, base + cam + 0x60 + 20, 4) &&
+        ns::GuestTryCopy(&r11, base + cam + 0x60 + 44, 4)) {
+      r0 = __builtin_bswap32(r0);
+      r5 = __builtin_bswap32(r5);
+      r11 = __builtin_bswap32(r11);
+      std::memcpy(&m00, &r0, 4);
+      std::memcpy(&m11, &r5, 4);
+      std::memcpy(&m23, &r11, 4);
+      if (std::fabs(m23 - 1.0f) < 1e-3f && m00 < -0.1f && std::fabs(m11) > 0.1f) {
+        ns::g_sampler_viewcam.store(cam, std::memory_order_relaxed);
+        main_cam = cam;
+      }
+    }
+  }
+  if (mtx != 0 && cam == main_cam) {
+    // When Native scene builds are disabled (Emulated mode), feed the raw guest
+    // view/proj into the benchmark so it can seed its basis and track live pose.
+    if (!ns::Enabled() && !skate3::benchmark::CameraOverrideActive()) {
+      float gv[16], gp[16];
+      for (int i = 0; i < 16; ++i) {
+        uint32_t rv, rp;
+        std::memcpy(&rv, base + mtx + i * 4, 4);
+        std::memcpy(&rp, base + cam + 0x60 + i * 4, 4);
+        rv = __builtin_bswap32(rv);
+        rp = __builtin_bswap32(rp);
+        std::memcpy(&gv[i], &rv, 4);
+        std::memcpy(&gp[i], &rp, 4);
+      }
+      skate3::benchmark::ObserveGuestViewCamera(gv, gp);
+    }
     float v[16];
-    {
+    float unused_pos[3];
+    bool rewrite = skate3::benchmark::GetCameraOverrideView(v, unused_pos);
+    if (!rewrite &&
+        ns::g_freecam_guest_active.load(std::memory_order_acquire) != 0) {
       std::lock_guard<std::mutex> lock(ns::g_freecam_guest_mutex);
       std::memcpy(v, ns::g_freecam_guest_view, sizeof(v));
+      rewrite = true;
     }
-    for (int i = 0; i < 16; ++i) {
-      uint32_t raw;
-      std::memcpy(&raw, &v[i], 4);
-      raw = __builtin_bswap32(raw);
-      std::memcpy(base + mtx + i * 4, &raw, 4);
+    if (rewrite) {
+      for (int i = 0; i < 16; ++i) {
+        uint32_t raw;
+        std::memcpy(&raw, &v[i], 4);
+        raw = __builtin_bswap32(raw);
+        std::memcpy(base + mtx + i * 4, &raw, 4);
+      }
+      ns::g_freecam_guest_rewrites.fetch_add(1, std::memory_order_relaxed);
     }
-    ns::g_freecam_guest_rewrites.fetch_add(1, std::memory_order_relaxed);
   }
   __imp__sub_82802A00(ctx, base);
+}
+
+// Sk8::CameraPresentation::GetMatrix(bool) const (sret Matrix44Affine in r3):
+// Upstream source of the world-space camera matrix for RenderMan::UpdateCamera,
+// PostFX CSM shadow cascade setup, AntiFrustumManager occlusion culling,
+// cLivingWorldPresEntity distance fade, CameraStreamerController (all 3 stream
+// focuses), world particles, crowd imposters, and 3D audio.
+extern "C" REX_FUNC(sub_827A0C70) {
+  __imp__sub_827A0C70(ctx, base);
+  const uint32_t sret = ctx.r3.u32;
+  float world[16];
+  if (sret >= 0x10000 && sret < 0xF0000000u &&
+      !skate3::native_scene::LoadingOrFrontendActive() &&
+      skate3::benchmark::GetCameraOverrideWorld(world)) {
+    for (int i = 0; i < 16; ++i) {
+      uint32_t raw;
+      std::memcpy(&raw, &world[i], 4);
+      raw = __builtin_bswap32(raw);
+      std::memcpy(base + sret + i * 4, &raw, 4);
+    }
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+      REXLOG_INFO(
+          "benchmark: CameraPresentation::GetMatrix override active "
+          "(CSM, occlusion, LW fade, particles, streams aligned to camera)");
+    }
+  }
+}
+
+// Sk8::CameraPresentation::GetMatrixPrevious() const (sret Matrix44Affine in r3):
+// Consumed by PostFX::SetParameters_MotionBlur. Keep aligned with GetMatrix
+// while benchmark takeover is active so motion blur does not compute a bogus
+// jump back to the skater camera.
+extern "C" REX_FUNC(sub_827E1E30) {
+  __imp__sub_827E1E30(ctx, base);
+  const uint32_t sret = ctx.r3.u32;
+  float world[16];
+  if (sret >= 0x10000 && sret < 0xF0000000u &&
+      !skate3::native_scene::LoadingOrFrontendActive() &&
+      skate3::benchmark::GetCameraOverrideWorld(world)) {
+    for (int i = 0; i < 16; ++i) {
+      uint32_t raw;
+      std::memcpy(&raw, &world[i], 4);
+      raw = __builtin_bswap32(raw);
+      std::memcpy(base + sret + i * 4, &raw, 4);
+    }
+  }
 }
 

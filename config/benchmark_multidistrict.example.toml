@@ -1,0 +1,121 @@
+# Multi-District Skate 3 Recomp benchmark script (TOML).
+#
+# Demonstrates automatic cross-district world switching during a single
+# benchmark run (University -> Downtown -> Industrial -> Stadium -> University).
+#
+# Run from the command line:
+#   skate3.exe --skate3_benchmark \
+#              --skate3_benchmark_script config/benchmark_multidistrict.example.toml \
+#              --skate3_benchmark_label multidistrict --skate3_benchmark_exit
+#
+# Add --skate3_benchmark_parity to capture paired Native + Emulated screenshots
+# at every checkpoint across all districts.
+#
+# Supported `default_world` / per-scene `world` values:
+#   university       - University District (DIST_University)
+#   downtown         - Downtown District (DIST_DownTown)
+#   industrial       - Industrial District (DIST_Industrial)
+#   megapark         - Stadium (DIST_MegaPark, alias: stadium)
+#   startpark        - Carverton Memorial / Start Park (DIST_StartPark)
+#   skateschool      - Coach Frank's Skate School (DIST_SkateSchool)
+#   downtown_park    - Downtown Skate Park (DIST_DownTownSkatePark)
+#   industrial_park  - Industrial Team HQ Park (DIST_IndustrialSkatePark)
+#   "0x..."          - Raw 64-bit world key hex string
+
+name = "Port Carverton Multi-District Tour"
+description = "Cross-district graphical benchmark touring University District, Downtown Plaza of Solitude, Industrial Pipe Works, and the Stadium."
+
+default_world = "university"
+stream_wait_min_s = 0.75
+stream_wait_max_s = 8.0
+settle_s = 0.75
+
+[[scene]]
+name = "university_spawn"
+description = "PCU Library spawn: skater shading, cloth, dynamic shadows, and glass facade"
+world = "university"
+duration_s = 4.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [300.91, 74.84, -434.89]
+  yaw = -68.6
+  pitch = 0.4
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [303.41, 75.44, -436.39]
+  yaw = -82.6
+  pitch = -3.6
+  zoom = 1.0
+
+[[scene]]
+name = "downtown_plaza_of_solitude"
+description = "Downtown District: Plaza of Solitude palm shadows, architecture, and urban plaza sweep"
+world = "downtown"
+duration_s = 5.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [-218.70, 57.00, -185.70]
+  yaw = -76.5
+  pitch = -22.0
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [-228.00, 56.00, -174.00]
+  yaw = -96.0
+  pitch = -18.0
+  zoom = 1.0
+
+[[scene]]
+name = "industrial_pipe_works"
+description = "Industrial District: Pipe Works loading bays, concrete surfaces, and hillside vista"
+world = "industrial"
+duration_s = 5.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [-82.90, 22.00, -284.40]
+  yaw = 115.0
+  pitch = -20.0
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [-74.00, 21.00, -276.00]
+  yaw = 135.0
+  pitch = -15.0
+  zoom = 1.0
+
+[[scene]]
+name = "stadium_floor"
+description = "Indoor Stadium (DIST_MegaPark): wooden ramps, arena lighting, and open floor sweep"
+world = "megapark"
+duration_s = 4.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [68.20, 9.00, -133.10]
+  yaw = -19.0
+  pitch = -24.0
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [76.00, 10.00, -124.00]
+  yaw = -35.0
+  pitch = -20.0
+  zoom = 1.0
+
+[[scene]]
+name = "university_glass_plaza"
+description = "Return to University District: PCU Library glass plaza sweep and living-world pedestrians"
+world = "university"
+duration_s = 5.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [265.91, 82.34, -452.89]
+  yaw = -8.6
+  pitch = -11.6
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [280.91, 81.34, -469.89]
+  yaw = -38.6
+  pitch = -9.6
+  zoom = 1.0

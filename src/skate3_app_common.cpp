@@ -1,5 +1,6 @@
 #include "skate3_app_common.h"
 
+#include "skate3_benchmark.h"
 #include "skate3_demo_path.h"
 #include "skate3_fov.h"
 #include "skate3_freecam_input.h"
@@ -114,7 +115,8 @@ namespace {
 
 void ApplyDemoPathProfileOverride() {
   if (!rex::cvar::Query<bool>("skate3_demo_path") &&
-      !rex::cvar::Query<bool>("skate3_demo_path_probe")) {
+      !rex::cvar::Query<bool>("skate3_demo_path_probe") &&
+      !skate3::benchmark::AutoBootRequested()) {
     return;
   }
   if (rex::cvar::Query<bool>("skate3_demo_path_signed_in")) {
@@ -592,6 +594,7 @@ void Skate3BaseApp::OnConfigureFonts(ImFontAtlas* atlas) {
 
 std::optional<rex::PathConfig> Skate3BaseApp::OnFinalizePaths(
     const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) {
+  skate3::benchmark::LatchBootState();
   config_path_ = defaults.config_path;
   user_settings_path_ = defaults.user_data_root / std::string(kSettingsFilename);
   profiles_path_ = skate3::ProfilesFilePath(defaults.user_data_root);
@@ -691,6 +694,9 @@ void Skate3BaseApp::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   // skate3_native_render_mode_indicator shows it live). Input-transparent,
   // so it never affects cursor or focus handling.
   render_mode_indicator_ = std::make_unique<skate3::RenderModeIndicator>(drawer);
+  benchmark_hud_overlay_ =
+      std::make_unique<skate3::benchmark::BenchmarkHudOverlay>(drawer);
+  skate3::screenshot::RememberPresenter(drawer ? drawer->presenter() : nullptr);
   rex::ui::RegisterBind("bind_skate3_menu", "Escape", "Skate 3 settings", [this] {
     // Escape backs out of the settings screen level by level (rows ->
     // category rail -> closed); when the screen is closed it opens it.
@@ -752,6 +758,10 @@ void Skate3BaseApp::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
                               skate3_native_render_scene_freecam,
                               !REXCVAR_GET(skate3_native_render_scene_freecam));
                         });
+  rex::ui::RegisterBind("bind_skate3_benchmark", "Ctrl+Shift+M",
+                        "Start/stop benchmark run", [] {
+                          skate3::benchmark::Toggle();
+                        });
 }
 
 void Skate3BaseApp::OnPostSetup() {
@@ -770,12 +780,15 @@ void Skate3BaseApp::OnPostSetup() {
     input_system->SetActiveCallback([this]() {
       const bool settings_visible = simple_settings_dialog_ && simple_settings_dialog_->visible();
       const bool xam_ui_active = rex::kernel::xam::xeXamIsUIActive();
-      // The drone cam owns the keyboard while flying: keep guest input off
-      // so the fly keys don't also steer the skater.
+      // The drone cam or benchmark owns the camera while active: keep guest
+      // input off so fly keys or accidental controller motion don't steer the
+      // skater or open menus mid-run.
       const bool freecam_captures =
           REXCVAR_GET(skate3_native_render_scene_freecam) &&
           REXCVAR_GET(skate3_native_render_scene_freecam_capture_input);
-      return !settings_visible && !xam_ui_active && !freecam_captures;
+      const bool benchmark_captures = skate3::benchmark::CameraOverrideActive();
+      return !settings_visible && !xam_ui_active && !freecam_captures &&
+             !benchmark_captures;
     });
     input_system->SetMenuChordCallback([this]() {
       app_context().CallInUIThreadDeferred([this]() { ToggleSimpleSettings(); });
@@ -815,6 +828,26 @@ void Skate3BaseApp::OnPostSetup() {
   skate3::demo_path::SetUiInputProvider([this]() {
     return static_cast<rex::input::InputSystem*>(runtime()->input_system());
   });
+  skate3::benchmark::SetExitCallback([this]() {
+#if REX_PLATFORM_MAC || REX_PLATFORM_LINUX
+    std::thread([]() {
+      std::this_thread::sleep_for(std::chrono::seconds(10));
+      REXLOG_WARN("Benchmark auto-exit watchdog terminating process after timeout");
+      std::_Exit(EXIT_SUCCESS);
+    }).detach();
+#endif
+    app_context().CallInUIThreadDeferred([this]() {
+#if REX_PLATFORM_MAC
+      app_context().QuitFromUIThread();
+#else
+      if (window()) {
+        window()->RequestClose();
+      } else {
+        app_context().QuitFromUIThread();
+      }
+#endif
+    });
+  });
   if (dispatcher->InitializeFunctionTable(eawebkit_PPCImageConfig.code_base,
                                           eawebkit_PPCImageConfig.code_size,
                                           eawebkit_PPCImageConfig.image_base,
@@ -840,11 +873,15 @@ void Skate3BaseApp::OnShutdown() {
   rex::ui::UnregisterBind("bind_skate3_log_debug_marker");
   rex::ui::UnregisterBind("bind_skate3_log_user_marker");
   rex::ui::UnregisterBind("bind_skate3_native_debug");
+  rex::ui::UnregisterBind("bind_skate3_benchmark");
+  skate3::benchmark::SetExitCallback({});
+  skate3::screenshot::RememberPresenter(nullptr);
   ApplyGameplayCursorMode();
   skate3::native_scene::SetSettingsMenuBlur(false);
   simple_settings_dialog_.reset();
   native_debug_dialog_.reset();
   render_mode_indicator_.reset();
+  benchmark_hud_overlay_.reset();
 }
 
 void Skate3BaseApp::ToggleSimpleSettings() {

@@ -1,0 +1,138 @@
+# Example Skate 3 Recomp benchmark script (TOML).
+#
+# Run from the command line:
+#   skate3.exe --skate3_benchmark --skate3_benchmark_script config/benchmark_university.example.toml \
+#              --skate3_benchmark_label baseline --skate3_benchmark_exit
+#
+# Add --skate3_benchmark_parity to capture paired Native + Emulated screenshots
+# at every checkpoint from the exact same camera matrix.
+#
+# You can also author custom scripts interactively in-game:
+#   1. Press End to fly the drone camera to any vantage point.
+#   2. Open F12 (Native Render Debug) -> Benchmark -> Author custom scenes.
+#   3. Click "Add as Scene" / "Append Keyframe", then "Save draft TOML".
+
+name = "University District Graphical Tour"
+description = "Fixed 6-scene tour across Port Carverton University covering skater shading and dynamic shadows, reflective glass facades, Chan Center foliage and PCSS shadows, Landsharks MegaPark entrance, lower campus overlook, and panoramic draw distance."
+
+# District/world for all scenes unless overridden per-scene via `world = "..."`:
+# Supported names: university, downtown, industrial, megapark, startpark,
+#                  skateschool, downtown_park, industrial_park (or "0x..." key).
+default_world = "university"
+
+# Streaming & settle timing defaults before each scene begins recording metrics:
+stream_wait_min_s = 0.5
+stream_wait_max_s = 8.0
+settle_s = 0.75
+
+[[scene]]
+name = "skater_spawn"
+description = "Hero shot at PCU Library spawn: skater CAC lighting, Ropa cloth, hair, dynamic CSM shadow, and glass plaza"
+duration_s = 4.0
+easing = "smoothstep"
+capture_at = [0.0, 0.5]
+  [[scene.keyframe]]
+  pos = [300.91, 74.84, -434.89]
+  yaw = -68.6
+  pitch = 0.4
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [303.41, 75.44, -436.39]
+  yaw = -82.6
+  pitch = -3.6
+  zoom = 1.0
+
+[[scene]]
+name = "glass_plaza"
+description = "Elevated sweep across PCU Library glass facades, bridge overhang, rails, props, and SSAO contact shading"
+duration_s = 5.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [265.91, 82.34, -452.89]
+  yaw = -8.6
+  pitch = -11.6
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [280.91, 81.34, -469.89]
+  yaw = -38.6
+  pitch = -9.6
+  zoom = 1.0
+
+[[scene]]
+name = "chan_center_foliage"
+description = "Flythrough across Chan Center courtyard: trees, foliage, long PCSS static sun shadows, and pedestrians"
+duration_s = 5.0
+easing = "catmull_rom"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [324.91, 80.84, -422.89]
+  yaw = -33.6
+  pitch = -7.6
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [336.91, 82.84, -402.89]
+  yaw = -53.6
+  pitch = -9.6
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [322.91, 81.84, -379.89]
+  yaw = -93.6
+  pitch = -8.6
+  zoom = 1.0
+
+[[scene]]
+name = "megapark_entrance"
+description = "Sweep past Landsharks MegaPark tunnel entrance, desert rock cliffs, trees, and sunlit plaza"
+duration_s = 5.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [315.0, 96.0, -455.0]
+  yaw = -108.0
+  pitch = -14.0
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [336.0, 102.0, -445.0]
+  yaw = -116.0
+  pitch = -17.0
+  zoom = 1.0
+
+[[scene]]
+name = "campus_overlook"
+description = "Traversal past PCU Library toward the Stadium, Clock Tower, campus courtyard, and bay horizon"
+duration_s = 5.0
+easing = "smoothstep"
+capture_at = [0.5]
+  [[scene.keyframe]]
+  pos = [225.0, 88.0, -405.0]
+  yaw = -58.0
+  pitch = -11.0
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [175.0, 84.0, -375.0]
+  yaw = -40.0
+  pitch = -12.0
+  zoom = 1.0
+
+[[scene]]
+name = "vista_panoramic"
+description = "High panoramic sweep over Port Carverton University, Stadium, Bay, and Downtown skyline"
+duration_s = 6.0
+easing = "catmull_rom"
+capture_at = [0.0, 0.5, 1.0]
+  [[scene.keyframe]]
+  pos = [275.91, 102.84, -459.89]
+  yaw = -53.6
+  pitch = -17.6
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [300.91, 108.84, -419.89]
+  yaw = -23.6
+  pitch = -15.6
+  zoom = 1.0
+  [[scene.keyframe]]
+  pos = [255.0, 105.0, -405.0]
+  yaw = -62.0
+  pitch = -14.0
+  zoom = 1.0
