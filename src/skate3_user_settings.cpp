@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 
 #include <toml++/toml.hpp>
 
@@ -86,11 +87,16 @@ std::filesystem::path ProfilesFilePath(const std::filesystem::path& user_data_ro
 
 LocalProfileStore LoadProfiles(const std::filesystem::path& profiles_path) {
   LocalProfileStore store;
-  if (!std::filesystem::exists(profiles_path)) {
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(profiles_path, exists_ec)) {
+    return store;
+  }
+  std::ifstream file(profiles_path, std::ios::binary);
+  if (!file.is_open()) {
     return store;
   }
   try {
-    auto table = toml::parse_file(profiles_path.string());
+    auto table = toml::parse(file, rex::path_to_utf8(profiles_path));
     store.selected_profile = table["selected_profile"].value_or(std::string{});
     if (auto profiles = table["profiles"].as_array()) {
       profiles->for_each([&](toml::table& profile_table) {

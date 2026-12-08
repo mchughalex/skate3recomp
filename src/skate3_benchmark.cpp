@@ -24,6 +24,7 @@
 #include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/kernel/guest_presence.h>
 #include <rex/kernel/xam/input_injection.h>
@@ -662,11 +663,16 @@ const char* PlatformName() {
 bool LoadScriptFromToml(const std::string& path, BenchmarkScript& out,
                         std::string& error_out) {
   try {
-    toml::table tbl = toml::parse_file(path);
+    const std::filesystem::path file_path = rex::to_path(path);
+    std::ifstream file(file_path, std::ios::binary);
+    if (!file.is_open()) {
+      error_out = "Could not open TOML script: " + path;
+      return false;
+    }
+    toml::table tbl = toml::parse(file, path);
     BenchmarkScript s;
     s.source_path = path;
-    s.name = tbl["name"].value_or(
-        std::filesystem::path(path).stem().string());
+    s.name = tbl["name"].value_or(rex::path_to_utf8(file_path.stem()));
     s.description = tbl["description"].value_or(std::string{});
     s.stream_wait_min_s =
         std::clamp(tbl["stream_wait_min_s"].value_or(0.5), 0.0, 10.0);

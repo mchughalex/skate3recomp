@@ -30,6 +30,7 @@ class Skate3BaseApp : public rex::ReXApp {
       const rex::PathConfig& defaults,
       std::function<void(rex::PathConfig)> resume) override;
   void OnConfigurePaths(rex::PathConfig& paths) override;
+  void OnPostInitLogging() override;
   void OnConfigureFonts(ImFontAtlas* atlas) override;
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override;
   void OnPostSetup() override;
@@ -58,6 +59,7 @@ class Skate3BaseApp : public rex::ReXApp {
   std::filesystem::path config_path_;
   std::filesystem::path user_settings_path_;
   std::filesystem::path profiles_path_;
+  std::string settings_load_note_;
   std::unique_ptr<rex::ui::SimpleSettingsDialog> simple_settings_dialog_;
   std::unique_ptr<skate3::NativeDebugDialog> native_debug_dialog_;
   std::unique_ptr<skate3::RenderModeIndicator> render_mode_indicator_;

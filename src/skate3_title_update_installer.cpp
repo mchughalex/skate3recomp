@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/acquire_wizard_overlay.h>
 #include <rex/ui/windowed_app_context.h>
@@ -775,7 +776,7 @@ void ShowTitleUpdateInstallWizard(rex::ui::ImGuiDrawer* drawer, rex::PathConfig 
   options.intro =
       "This build of Skate 3 requires Title Update 3, a free update originally published on "
       "Xbox Live. It is not part of the game disc.";
-  options.target_directory = game_root.string();
+  options.target_directory = rex::path_to_utf8(game_root);
   options.initial_status =
       "Download it automatically, or select a title update package you already have.";
   options.fetch_button_label = "Download (1.7 MB)";

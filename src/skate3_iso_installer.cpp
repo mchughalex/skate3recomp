@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/install_wizard_overlay.h>
 #include <rex/ui/windowed_app_context.h>
@@ -432,7 +433,7 @@ void ShowRexglueIsoInstallWizard(rex::ui::ImGuiDrawer* drawer, rex::PathConfig r
   new rex::ui::InstallWizardDialog(
       drawer, "Setup", "Game Files",
       "Skate 3 game files were not found. Select your Xbox 360 ISO to install them.",
-      game_root.string(), std::move(pick_source), std::move(install),
+      rex::path_to_utf8(game_root), std::move(pick_source), std::move(install),
       [runtime_paths = std::move(runtime_paths), complete = std::move(complete)]() mutable {
         if (complete) {
           complete(std::move(runtime_paths));

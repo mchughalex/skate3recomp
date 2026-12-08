@@ -38,6 +38,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <ShlObj.h>
 #elif defined(__linux__) || defined(__APPLE__)
 #include <spawn.h>
 #if defined(__APPLE__)
@@ -332,14 +333,26 @@ std::filesystem::path DefaultDocumentsUserRoot() {
 
 std::filesystem::path DefaultRoamingUserRoot() {
 #if defined(_WIN32)
-  char* appdata = nullptr;
+  wchar_t* appdata = nullptr;
   size_t appdata_size = 0;
-  if (_dupenv_s(&appdata, &appdata_size, "APPDATA") == 0 && appdata && *appdata) {
+  if (_wdupenv_s(&appdata, &appdata_size, L"APPDATA") == 0 && appdata && *appdata) {
     std::filesystem::path result = std::filesystem::path(appdata) / std::string(kUserDirectoryName);
     std::free(appdata);
     return result;
   }
   std::free(appdata);
+
+  PWSTR roaming = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, nullptr,
+                                     &roaming)) &&
+      roaming && *roaming) {
+    std::filesystem::path result = std::filesystem::path(roaming) / std::string(kUserDirectoryName);
+    CoTaskMemFree(roaming);
+    return result;
+  }
+  if (roaming) {
+    CoTaskMemFree(roaming);
+  }
 #endif
   return DefaultDocumentsUserRoot();
 }
@@ -384,11 +397,16 @@ bool ConfigContainsAnyKey(const toml::table& table, std::initializer_list<std::s
 
 bool ConfigFileContainsAnyKey(const std::filesystem::path& config_path,
                               std::initializer_list<std::string_view> keys) {
-  if (config_path.empty() || !std::filesystem::exists(config_path)) {
+  std::error_code exists_ec;
+  if (config_path.empty() || !std::filesystem::exists(config_path, exists_ec)) {
+    return false;
+  }
+  std::ifstream file(config_path, std::ios::binary);
+  if (!file.is_open()) {
     return false;
   }
   try {
-    auto config = toml::parse_file(config_path.string());
+    auto config = toml::parse(file, rex::path_to_utf8(config_path));
     return ConfigContainsAnyKey(config, keys);
   } catch (const toml::parse_error&) {
     return false;
@@ -466,8 +484,10 @@ std::filesystem::path InstalledMarketplaceContentPath(const std::filesystem::pat
 std::filesystem::path InstalledMarketplaceHeaderPath(const std::filesystem::path& content_root,
                                                      uint32_t title_id,
                                                      const std::filesystem::path& package_path) {
+  auto header_name = package_path.filename();
+  header_name += ".header";
   return content_root / "0000000000000000" / Hex8(title_id) / "Headers" / "00000002" /
-         (package_path.filename().string() + ".header");
+         header_name;
 }
 
 bool IsInstalledMarketplaceContent(const std::filesystem::path& content_root, uint32_t title_id,
@@ -502,7 +522,7 @@ std::vector<std::filesystem::path> DiscoverDlcSourceDirectories(
 
   const std::string configured_root = REXCVAR_GET(skate3_dlc_root);
   if (!configured_root.empty()) {
-    add_dir(configured_root);
+    add_dir(rex::to_path(configured_root));
   }
   add_dir(executable_root / std::string(kDlcDirectoryName));
   add_dir(game_data_root / std::string(kDlcDirectoryName));
@@ -529,14 +549,25 @@ void Skate3BaseApp::OnConfigurePaths(rex::PathConfig& paths) {
   {
     const std::string prepare_iso = REXCVAR_GET(skate3_prepare_iso);
     if (!prepare_iso.empty()) {
-      std::exit(skate3::RunIsoPrepare(prepare_iso, ResolveRuntimeGameDataRoot(paths)));
+      std::exit(skate3::RunIsoPrepare(rex::to_path(prepare_iso), ResolveRuntimeGameDataRoot(paths)));
     }
   }
   config_path_ = paths.config_path;
+  std::error_code exists_ec;
+  const bool existed = std::filesystem::exists(user_settings_path_, exists_ec);
   LoadAndNormalizeSimpleSettings(user_settings_path_, config_path_);
+  const bool exists_after = std::filesystem::exists(user_settings_path_, exists_ec);
+  settings_load_note_ = existed ? "loaded" : (exists_after ? "created" : "not_written");
   Skate3InitializeFieldOfViewOverride();
   ApplyUltrawideVideoDefaults();
   DisableActiveDebugDiagnostics();
+}
+
+void Skate3BaseApp::OnPostInitLogging() {
+  if (!user_settings_path_.empty()) {
+    REXLOG_INFO("  Settings file:  {} ({})", rex::path_to_utf8(user_settings_path_),
+                settings_load_note_);
+  }
 }
 
 void Skate3BaseApp::OnConfigureFonts(ImFontAtlas* atlas) {
@@ -617,7 +648,7 @@ std::optional<rex::PathConfig> Skate3BaseApp::OnFinalizePaths(
   runtime_paths.config_path.clear();
   if (!skate3::IsGameInstalled(runtime_paths.game_data_root)) {
     REXLOG_INFO("Game files not found at {}; launching rexglue ISO installer",
-                runtime_paths.game_data_root.string());
+                rex::path_to_utf8(runtime_paths.game_data_root));
 #if defined(__APPLE__)
     if (const char* automated_iso = std::getenv("SKATE3_INSTALL_ISO");
         automated_iso == nullptr || *automated_iso == '\0') {
@@ -658,7 +689,7 @@ std::optional<rex::PathConfig> Skate3BaseApp::OnFinalizePaths(
   // the title update missing.
   if (!skate3::IsTitleUpdateInstalled(runtime_paths.game_data_root)) {
     REXLOG_INFO("Skate 3 Title Update 3 not staged at {}; launching title update installer",
-                runtime_paths.game_data_root.string());
+                rex::path_to_utf8(runtime_paths.game_data_root));
 #if defined(__APPLE__)
     if (const char* automated_tu = std::getenv("SKATE3_INSTALL_TU");
         automated_tu == nullptr || *automated_tu == '\0') {
@@ -809,7 +840,7 @@ void Skate3BaseApp::OnPostSetup() {
         runtime()->kernel_state()->content_manager()) {
       runtime()->kernel_state()->content_manager()->SetContentTypeRoot(
           rex::system::XContentType::kSavedGame, portable_saves);
-      REXLOG_INFO("Skate 3 saves: using portable folder {}", portable_saves.string());
+      REXLOG_INFO("Skate 3 saves: using portable folder {}", rex::path_to_utf8(portable_saves));
     }
   }
   InstallDlcPackages();
@@ -1016,8 +1047,8 @@ void Skate3BaseApp::ApplyGameplayCursorMode() {
 void Skate3BaseApp::RestartGame() {
   app_context().CallInUIThreadDeferred([this]() {
 #if defined(_WIN32)
-    wchar_t executable_path[MAX_PATH] = {};
-    if (!GetModuleFileNameW(nullptr, executable_path, MAX_PATH)) {
+    const auto executable_path = rex::filesystem::GetExecutablePath();
+    if (executable_path.empty()) {
       REXLOG_WARN("Restart requested, but the executable path could not be resolved");
       return;
     }
@@ -1026,8 +1057,8 @@ void Skate3BaseApp::RestartGame() {
     STARTUPINFOW startup_info{};
     startup_info.cb = sizeof(startup_info);
     PROCESS_INFORMATION process_info{};
-    if (!CreateProcessW(executable_path, command_line.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                        nullptr, &startup_info, &process_info)) {
+    if (!CreateProcessW(executable_path.c_str(), command_line.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &startup_info, &process_info)) {
       REXLOG_WARN("Restart requested, but launching a new process failed");
       return;
     }
@@ -1111,9 +1142,9 @@ void Skate3BaseApp::SaveDrawFingerprintLog() {
   const auto path = cache_root() / filename.str();
   if (rex::perf::StartCapture(counters_path, path)) {
     REXLOG_INFO("Started perf capture; counter log will be saved to {}",
-                counters_path.string());
+                rex::path_to_utf8(counters_path));
     REXLOG_INFO("Started perf capture; draw fingerprint log will be saved to {}",
-                path.string());
+                rex::path_to_utf8(path));
   } else {
     REXLOG_WARN("Perf capture is already running");
   }
@@ -1216,14 +1247,14 @@ void Skate3BaseApp::InstallRecipeOverlay() {
   const auto content_root = runtime()->game_data_root() / "data" / "content";
   if (!std::filesystem::exists(content_root)) {
     REXLOG_WARN("Skipping Skate 3 recipe VFS overlay; content root not found: {}",
-                content_root.string());
+                rex::path_to_utf8(content_root));
     return;
   }
 
   const auto aliases = DiscoverRecipeAliases(content_root);
   if (aliases.empty()) {
     REXLOG_WARN("Skipping Skate 3 recipe VFS overlay; no recipe aliases found in {}",
-                content_root.string());
+                rex::path_to_utf8(content_root));
     return;
   }
 
@@ -1232,7 +1263,7 @@ void Skate3BaseApp::InstallRecipeOverlay() {
   std::filesystem::create_directories(overlay_root, ec);
   if (ec) {
     REXLOG_WARN("Skipping Skate 3 BIG-directory VFS overlay; failed to create {}: {}",
-                overlay_root.string(), ec.message());
+                rex::path_to_utf8(overlay_root), ec.message());
     return;
   }
 
@@ -1259,7 +1290,7 @@ void Skate3BaseApp::InstallRecipeOverlay() {
 
   if (!created) {
     REXLOG_WARN("Skipping Skate 3 BIG-directory VFS overlay; failed to create alias directories in {}",
-                overlay_root.string());
+                rex::path_to_utf8(overlay_root));
     return;
   }
 
@@ -1267,7 +1298,7 @@ void Skate3BaseApp::InstallRecipeOverlay() {
       "skate3bigdirs:", overlay_root, true);
   if (!device->Initialize()) {
     REXLOG_WARN("Skipping Skate 3 BIG-directory VFS overlay; failed to initialize host device for {}",
-                overlay_root.string());
+                rex::path_to_utf8(overlay_root));
     return;
   }
 
@@ -1286,7 +1317,7 @@ void Skate3BaseApp::InstallRecipeOverlay() {
       "skate3bigdirs:\\data\\state\\livingworldentities\\pedestrian\\plugin");
   recipe_overlay_installed_ = true;
   REXLOG_INFO("Installed Skate 3 BIG-directory VFS overlay with {} aliases from {}",
-              created, content_root.string());
+              created, rex::path_to_utf8(content_root));
 }
 
 void Skate3BaseApp::InstallBigDeviceAliases() {
@@ -1319,8 +1350,8 @@ void Skate3BaseApp::InstallDlcPackages() {
   std::error_code create_ec;
   std::filesystem::create_directories(user_dlc_root, create_ec);
   if (create_ec) {
-    REXLOG_WARN("Could not create Skate 3 DLC drop folder {}: {}", user_dlc_root.string(),
-                create_ec.message());
+    REXLOG_WARN("Could not create Skate 3 DLC drop folder {}: {}",
+                rex::path_to_utf8(user_dlc_root), create_ec.message());
   }
 
   const auto source_dirs =
@@ -1338,7 +1369,7 @@ void Skate3BaseApp::InstallDlcPackages() {
     std::error_code iter_ec;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(source_dir, iter_ec)) {
       if (iter_ec) {
-        REXLOG_WARN("Could not scan Skate 3 DLC folder {}: {}", source_dir.string(),
+        REXLOG_WARN("Could not scan Skate 3 DLC folder {}: {}", rex::path_to_utf8(source_dir),
                     iter_ec.message());
         break;
       }
@@ -1348,9 +1379,10 @@ void Skate3BaseApp::InstallDlcPackages() {
 
       const auto package_path = entry.path();
       std::error_code canonical_ec;
-      auto package_key = std::filesystem::weakly_canonical(package_path, canonical_ec).string();
+      auto package_key =
+          rex::path_to_utf8(std::filesystem::weakly_canonical(package_path, canonical_ec));
       if (canonical_ec) {
-        package_key = std::filesystem::absolute(package_path).string();
+        package_key = rex::path_to_utf8(std::filesystem::absolute(package_path));
       }
       if (!seen_packages.insert(package_key).second) {
         continue;
@@ -1358,7 +1390,8 @@ void Skate3BaseApp::InstallDlcPackages() {
 
       const auto header = rex::filesystem::StfsContainerDevice::ReadPackageHeader(package_path);
       if (!header) {
-        REXLOG_WARN("Skipping DLC candidate with invalid STFS header: {}", package_path.string());
+        REXLOG_WARN("Skipping DLC candidate with invalid STFS header: {}",
+                    rex::path_to_utf8(package_path));
         ++skipped_count;
         continue;
       }
@@ -1367,7 +1400,8 @@ void Skate3BaseApp::InstallDlcPackages() {
           static_cast<rex::system::XContentType>(header->metadata.content_type);
       if (content_type != rex::system::XContentType::kMarketplaceContent) {
         REXLOG_WARN("Skipping non-DLC content package {} with type {:08X}",
-                    package_path.filename().string(), static_cast<uint32_t>(content_type));
+                    rex::path_to_utf8(package_path.filename()),
+                    static_cast<uint32_t>(content_type));
         ++skipped_count;
         continue;
       }
@@ -1375,26 +1409,28 @@ void Skate3BaseApp::InstallDlcPackages() {
       const uint32_t package_title_id = header->metadata.execution_info.title_id;
       if (package_title_id != 0 && package_title_id != title_id) {
         REXLOG_WARN("Skipping DLC package {} for title {:08X}; running title is {:08X}",
-                    package_path.filename().string(), package_title_id, title_id);
+                    rex::path_to_utf8(package_path.filename()), package_title_id, title_id);
         ++skipped_count;
         continue;
       }
 
       if (IsInstalledMarketplaceContent(runtime()->user_data_root(), title_id, package_path)) {
-        REXLOG_INFO("DLC package already installed: {}", package_path.filename().string());
+        REXLOG_INFO("DLC package already installed: {}",
+                    rex::path_to_utf8(package_path.filename()));
         ++skipped_count;
         continue;
       }
 
-      REXLOG_INFO("Installing Skate 3 DLC package: {}", package_path.string());
+      REXLOG_INFO("Installing Skate 3 DLC package: {}", rex::path_to_utf8(package_path));
       const auto result = runtime()->kernel_state()->content_manager()->InstallContent(package_path);
       if (result == 0) {
         ++installed_count;
-        REXLOG_INFO("Installed Skate 3 DLC package: {}", package_path.filename().string());
+        REXLOG_INFO("Installed Skate 3 DLC package: {}",
+                    rex::path_to_utf8(package_path.filename()));
       } else {
         ++skipped_count;
         REXLOG_WARN("Failed to install Skate 3 DLC package {}: {:08X}",
-                    package_path.filename().string(), static_cast<uint32_t>(result));
+                    rex::path_to_utf8(package_path.filename()), static_cast<uint32_t>(result));
       }
     }
   }
@@ -1404,6 +1440,6 @@ void Skate3BaseApp::InstallDlcPackages() {
                 skipped_count);
   } else {
     REXLOG_INFO("No Skate 3 DLC packages found. Drop legally obtained DLC package files in {}",
-                user_dlc_root.string());
+                rex::path_to_utf8(user_dlc_root));
   }
 }
