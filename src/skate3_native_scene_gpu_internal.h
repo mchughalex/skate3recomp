@@ -604,6 +604,11 @@ struct RendererState {
   // feedback. The copy target idles in RENDER_TARGET state.
   nrhi::BindingLayout* screen_fx_layout = nullptr;
   nrhi::Pipeline* screen_fx_copy_pso = nullptr;
+  // Cached compiled screen_fx.hlsl shaders (0/1 = vs_raw/vs_scaled,
+  // 0/1 = ps_opaque/ps_alpha) so new blend/mask PSO variants never
+  // re-run synchronous HLSL compilation on the render thread.
+  nrhi::Shader* screen_fx_vs[2] = {};
+  nrhi::Shader* screen_fx_ps[2] = {};
   std::unordered_map<uint64_t, nrhi::Pipeline*> screen_fx_psos;
   nrhi::Format screen_fx_format = nrhi::Format::kUnknown;
   nrhi::Texture* screen_fx_input = nullptr;
@@ -1032,6 +1037,10 @@ struct RendererState {
     uint64_t downgrade_since = 0;
   };
   std::unordered_map<uint64_t, TexStickySite> tex_sticky;
+  // First frame a texture object resolved white-with-heal-in-flight:
+  // brand-new items (no sticky fallback) skip drawing for a short window
+  // instead of flashing white during streaming.
+  std::unordered_map<uint32_t, uint64_t> tex_pending_first;
   bool failed = false;
   bool announced = false;
 };

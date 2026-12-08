@@ -74,6 +74,8 @@ inline CharacterFadeUniformReservation ReserveCharacterFadeUniforms(
 // on the same reservation, including a remembered failure to reserve both.
 class CharacterFadeUniformCache {
  public:
+  void Clear() { reservations_.clear(); }
+
   const CharacterFadeUniformReservation& Reserve(
       const void* item, uint32_t& cursor, uint64_t palette_bytes,
       uint32_t capacity, bool* newly_reserved = nullptr) {

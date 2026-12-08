@@ -3843,32 +3843,29 @@ nrhi::Pipeline* EnsureScreenFxPipeline(
     g_r.screen_fx_width = context.guest_output_width;
     g_r.screen_fx_height = context.guest_output_height;
   }
-  const auto build = [&](const char* file, const char* source,
-                         const char* vs_entry, const char* ps_entry,
-                         const nrhi::BlendStateDesc& state) {
-    nrhi::Shader* vs = device->CreateShader(MakeShaderDesc(
-        nrhi::ShaderStage::kVertex, file, source, vs_entry, nullptr, ""));
-    nrhi::Shader* ps = device->CreateShader(MakeShaderDesc(
-        nrhi::ShaderStage::kPixel, file, source, ps_entry, nullptr, ""));
-    nrhi::Pipeline* result = nullptr;
-    if (vs != nullptr && ps != nullptr) {
-      nrhi::GraphicsPipelineDesc desc;
-      desc.layout = g_r.screen_fx_layout;
-      desc.vs = vs;
-      desc.ps = ps;
-      desc.cull = nrhi::CullMode::kNone;
-      desc.rtv_format = format;
-      desc.sample_count = 1;
-      desc.blend = state;
-      result = device->CreateGraphicsPipeline(desc);
-    }
-    if (vs != nullptr) device->DestroyDeferred(vs);
-    if (ps != nullptr) device->DestroyDeferred(ps);
-    return result;
+  const auto build_with_shaders = [&](nrhi::Shader* vs, nrhi::Shader* ps,
+                                      const nrhi::BlendStateDesc& state) {
+    if (vs == nullptr || ps == nullptr) return static_cast<nrhi::Pipeline*>(nullptr);
+    nrhi::GraphicsPipelineDesc desc;
+    desc.layout = g_r.screen_fx_layout;
+    desc.vs = vs;
+    desc.ps = ps;
+    desc.cull = nrhi::CullMode::kNone;
+    desc.rtv_format = format;
+    desc.sample_count = 1;
+    desc.blend = state;
+    return device->CreateGraphicsPipeline(desc);
   };
   if (g_r.screen_fx_copy_pso == nullptr) {
-    g_r.screen_fx_copy_pso = build("photo_fx.hlsl", kPhotoFxShaderSource,
-                                  "vs_raw", "ps_blit", {});
+    nrhi::Shader* vs = device->CreateShader(MakeShaderDesc(
+        nrhi::ShaderStage::kVertex, "photo_fx.hlsl", kPhotoFxShaderSource,
+        "vs_raw", nullptr, ""));
+    nrhi::Shader* ps = device->CreateShader(MakeShaderDesc(
+        nrhi::ShaderStage::kPixel, "photo_fx.hlsl", kPhotoFxShaderSource,
+        "ps_blit", nullptr, ""));
+    g_r.screen_fx_copy_pso = build_with_shaders(vs, ps, {});
+    if (vs != nullptr) device->DestroyDeferred(vs);
+    if (ps != nullptr) device->DestroyDeferred(ps);
     if (g_r.screen_fx_copy_pso == nullptr) return nullptr;
   }
   const uint64_t key = uint64_t(fx.render_states[1] & 0x1FFF1FFFu) |
@@ -3877,11 +3874,21 @@ nrhi::Pipeline* EnsureScreenFxPipeline(
                        (uint64_t(fx.variant) << 37);
   const auto found = g_r.screen_fx_psos.find(key);
   if (found != g_r.screen_fx_psos.end()) return found->second;
-  const char* ps_entry = fx.variant == ScreenFxVariant::kOpaque ? "ps_opaque"
-                         : "ps_alpha";
-  nrhi::Pipeline* pso = build("screen_fx.hlsl", kScreenFxShaderSource,
-                              fx.scaled_uv ? "vs_scaled" : "vs_raw", ps_entry,
-                              blend);
+  const size_t vs_idx = fx.scaled_uv ? 1u : 0u;
+  const size_t ps_idx = fx.variant == ScreenFxVariant::kOpaque ? 0u : 1u;
+  if (g_r.screen_fx_vs[vs_idx] == nullptr) {
+    g_r.screen_fx_vs[vs_idx] = device->CreateShader(MakeShaderDesc(
+        nrhi::ShaderStage::kVertex, "screen_fx.hlsl", kScreenFxShaderSource,
+        fx.scaled_uv ? "vs_scaled" : "vs_raw", nullptr, ""));
+  }
+  if (g_r.screen_fx_ps[ps_idx] == nullptr) {
+    g_r.screen_fx_ps[ps_idx] = device->CreateShader(MakeShaderDesc(
+        nrhi::ShaderStage::kPixel, "screen_fx.hlsl", kScreenFxShaderSource,
+        fx.variant == ScreenFxVariant::kOpaque ? "ps_opaque" : "ps_alpha",
+        nullptr, ""));
+  }
+  nrhi::Pipeline* pso = build_with_shaders(g_r.screen_fx_vs[vs_idx],
+                                           g_r.screen_fx_ps[ps_idx], blend);
   if (pso == nullptr) return nullptr;
   // Bound the state cache even if the guest stages many unusual masks.
   if (g_r.screen_fx_psos.size() >= 64) {
@@ -6409,6 +6416,7 @@ void ReleaseRetiredAndFlushCaches(const NativeGuestOutputRenderContext& context)
     g_r.tex_routes.clear();
     g_r.words_sticky.clear();
     g_r.tex_sticky.clear();
+    g_r.tex_pending_first.clear();
     REXLOG_INFO("native-scene: texture cache flushed (debug dialog)");
   }
   if (g_flush_meshes.exchange(false, std::memory_order_relaxed)) {
@@ -8736,9 +8744,13 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   // cost. Sampled once per RenderScene call; the per-item clock reads only
   // happen while the cvar is on.
   const bool prof_items = REXCVAR_GET(skate3_native_render_scene_perf_items);
+  const bool entity_fade_on =
+      debug_mode == 0 && REXCVAR_GET(skate3_native_render_scene_entity_fade);
   bool opaque_scene_pass = false;
-  CharacterFadeUniformCache fade_uniforms;
-  std::unordered_map<const DrawItem*, VbBinding> fade_ropa_bindings;
+  static CharacterFadeUniformCache fade_uniforms;
+  fade_uniforms.Clear();
+  static std::vector<std::pair<const DrawItem*, VbBinding>> fade_ropa_bindings;
+  fade_ropa_bindings.clear();
   const auto draw_item = [&](const DrawItem& item) {
     // Stage split points (profiling only): t0..t1 mesh serve, t1..t2 texture
     // serve, t2..t3 constants assembly, t3..end binds + draw recording.
@@ -8748,10 +8760,12 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     if (prof_items) {
       di_t0 = PerfClock::now();
     }
-    const auto body_fade = ResolveCharacterBodyFade(
-        item.char_family, item.char_alpha, item.lw_alpha,
-        item.char_rows[14 * 4 + 1], item.char_rows[14 * 4],
-        debug_mode == 0 && REXCVAR_GET(skate3_native_render_scene_entity_fade));
+    const auto body_fade =
+        (entity_fade_on && item.char_family != 0)
+            ? ResolveCharacterBodyFade(
+                  item.char_family, item.char_alpha, item.lw_alpha,
+                  item.char_rows[14 * 4 + 1], item.char_rows[14 * 4], true)
+            : CharacterFadePolicy{};
     const bool shared_body_uniforms = body_fade.eligible &&
                                      body_fade.opacity > 0.004f &&
                                      body_fade.opacity < 0.999f;
@@ -9181,6 +9195,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         site.words_key = cur_key;
         site.area = cur_area;
         site.downgrade_since = 0;
+        if (!g_r.tex_pending_first.empty()) {
+          g_r.tex_pending_first.erase(tex_ptr);
+        }
         return t;
       }
       if (tex_pending) {
@@ -9219,6 +9236,24 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
             : nullptr;
     if (diffuse == nullptr) {
       diffuse = resolve_texture(item.diffuse_tex, 0);
+      if (diffuse == &g_r.white && tex_pending && item.diffuse_tex != 0 &&
+          !item.retained) {
+        // Brand-new content, first decode in flight, and no previous mip
+        // cached to serve: draw nothing for a short window instead of a
+        // white flash. Bounded so a permanently failing texture still falls
+        // back to visible white, and pruned if the map grows large.
+        if (g_r.tex_pending_first.size() > 2048) {
+          std::erase_if(g_r.tex_pending_first, [&](const auto& kv) {
+            return frame_number - kv.second >= 20;
+          });
+        }
+        const auto [pit, fresh] =
+            g_r.tex_pending_first.try_emplace(item.diffuse_tex, frame_number);
+        if (frame_number - pit->second < 20) {
+          g_skip_new.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+      }
     }
     const GuestTexture* lightmap =
         item.lightmap_tex != 0 && REXCVAR_GET(skate3_native_render_scene_lightmaps)
@@ -10013,10 +10048,17 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // from the ring (evicted / decode in flight) renormalize over what IS
     // present when at least half the kernel's weight survives.
     VbBinding item_vbv = buffers.vb_view;
-    const auto prepared_fade_vb = fade_ropa_bindings.find(&item);
-    if (shared_body_uniforms && prepared_fade_vb != fade_ropa_bindings.end()) {
-      item_vbv = prepared_fade_vb->second;
-    } else if (item.ropa && item.shape_count > 0 &&
+    bool reused_fade_vb = false;
+    if (shared_body_uniforms && !fade_ropa_bindings.empty()) {
+      for (const auto& entry : fade_ropa_bindings) {
+        if (entry.first == &item) {
+          item_vbv = entry.second;
+          reused_fade_vb = true;
+          break;
+        }
+      }
+    }
+    if (!reused_fade_vb && item.ropa && item.shape_count > 0 &&
         REXCVAR_GET(skate3_native_render_scene_ropa_blend)) {
       const std::vector<float>* gv[DrawItem::kShapeGens] = {};
       float gw[DrawItem::kShapeGens] = {};
@@ -10124,7 +10166,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       }
     }
     // The visibility and color passes bind the same cloth upload.
-    if (shared_body_uniforms && item.ropa) fade_ropa_bindings.try_emplace(&item, item_vbv);
+    if (shared_body_uniforms && item.ropa && !reused_fade_vb) {
+      fade_ropa_bindings.emplace_back(&item, item_vbv);
+    }
     cmd->SetVertexBuffer(item_vbv.buffer, item_vbv.offset, item_vbv.size_bytes,
                          item_vbv.stride);
     cmd->SetIndexBuffer(buffers.ib_view.buffer, buffers.ib_view.offset,
