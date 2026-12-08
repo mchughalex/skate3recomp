@@ -640,6 +640,17 @@ inline std::atomic<uint32_t> g_cur_vs_obj{0};
 // Traffic light shader family currently bound on PS / VS (0 = none, 1 = one, 2 = two).
 inline std::atomic<uint8_t> g_cur_ps_traffic{0};
 inline std::atomic<uint8_t> g_cur_vs_traffic{0};
+// ScreenFx and Hall of Meat shader flags classified on OnSetShader
+// (per-frame cached so recycled shader objects across streaming are never
+// stale and draw hooks avoid per-draw guest copies).
+// Remember: F408 (pixel=true) binds the actual VS (g_cur_ps_obj);
+// F150 (pixel=false) binds the actual PS (g_cur_vs_obj).
+inline std::atomic<uint8_t> g_cur_sfx_vs_kind{0};   // ScreenFxVertex
+inline std::atomic<bool> g_cur_sfx_vs_hdr_ok{false};
+inline std::atomic<uint8_t> g_cur_sfx_ps_kind{0};   // ScreenFxVariant
+inline std::atomic<bool> g_cur_sfx_ps_hdr_ok{false};
+inline std::atomic<bool> g_cur_ps_hom{false};
+inline std::atomic<bool> g_cur_vs_hom{false};
 inline std::atomic<uint32_t> g_rs_bank{0};
 inline std::atomic<uint32_t> g_cur_viewport[6];
 inline std::atomic<uint32_t> g_cur_scissor[4];

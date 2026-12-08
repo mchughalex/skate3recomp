@@ -17,15 +17,25 @@ inline constexpr uint32_t kScreenFxPsHeaderOffset = 0x28;
 inline constexpr uint32_t kScreenFxVsPathOffset = 0x394;
 inline constexpr uint32_t kScreenFxPsPathOffset = 0x54;
 
+inline bool ScreenFxVertexHeaderValid(uint32_t vertex_type,
+                                      uint32_t vertex_header) {
+  // sub_82B85770 patches the VS fetch instructions for the active vertex
+  // declaration, then ORs bit 0x40 into metadata[0]. This bit changes no
+  // shader identity; preserve all other stage/version checks.
+  return vertex_type == 6 && (vertex_header & ~0x40u) == 0x102a1101;
+}
+
+inline bool ScreenFxPixelHeaderValid(uint32_t pixel_type,
+                                     uint32_t pixel_header) {
+  return pixel_type == 7 && pixel_header == 0x102a1100;
+}
+
 inline bool ScreenFxShaderObjectHeadersValid(uint32_t vertex_type,
                                              uint32_t vertex_header,
                                              uint32_t pixel_type,
                                              uint32_t pixel_header) {
-  // sub_82B85770 patches the VS fetch instructions for the active vertex
-  // declaration, then ORs bit 0x40 into metadata[0]. This bit changes no
-  // shader identity; preserve all other stage/version checks.
-  return vertex_type == 6 && (vertex_header & ~0x40u) == 0x102a1101 &&
-         pixel_type == 7 && pixel_header == 0x102a1100;
+  return ScreenFxVertexHeaderValid(vertex_type, vertex_header) &&
+         ScreenFxPixelHeaderValid(pixel_type, pixel_header);
 }
 
 inline std::string_view ScreenFxShaderLeaf(std::string_view path) {

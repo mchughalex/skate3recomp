@@ -2926,39 +2926,18 @@ PfxCapture g_pfx_cap[kPfxPassCount] = {};
 namespace {
 
 void CaptureScreenFxState(uint8_t* base) {
-  // F408 binds the actual VS (tracked as g_cur_ps_obj), F150 the PS.
-  // Their constructors copy metadata after 872/40-byte object headers;
-  // the VS path is at +0x394, not inside its mutable fetch table at +0x54.
-  // Re-read both typed metadata headers and paths on recycled objects.
-  char paths[2][160] = {};
-  const uint32_t objects[2] = {
-      g_cur_ps_obj.load(std::memory_order_relaxed),
-      g_cur_vs_obj.load(std::memory_order_relaxed)};
-  constexpr uint32_t path_offsets[2] = {
-      kScreenFxVsPathOffset, kScreenFxPsPathOffset};
-  uint32_t types[2] = {}, headers[2] = {};
-  const bool have_headers =
-      GuestTryLoadU32(base, objects[0], &types[0]) &&
-      GuestTryLoadU32(base, objects[0] + kScreenFxVsHeaderOffset, &headers[0]) &&
-      GuestTryLoadU32(base, objects[1], &types[1]) &&
-      GuestTryLoadU32(base, objects[1] + kScreenFxPsHeaderOffset, &headers[1]);
-  for (unsigned i = 0; i < 2; ++i) {
-    if (objects[i] >= 0x10000) {
-      if (!GuestTryCopy(paths[i], base + objects[i] + path_offsets[i],
-                        sizeof(paths[i]) - 1)) {
-        paths[i][0] = '\0';
-      }
-    }
-  }
-  const auto variant = ClassifyScreenFxPixelShader(paths[1]);
-  const auto vertex = ClassifyScreenFxVertexShader(paths[0]);
+  // Shader classification runs once per shader bind in OnSetShader (cached
+  // per guest frame so recycled objects never stay stale across streaming).
+  const auto variant = static_cast<ScreenFxVariant>(
+      g_cur_sfx_ps_kind.load(std::memory_order_relaxed));
   if (variant == ScreenFxVariant::kNone) return;
   // A later matching draw with missing state must not inherit a previous
   // draw's bindings or rows, even within this same guest frame.
   g_frame_screen_fx = {};
-  if (!have_headers ||
-      !ScreenFxShaderObjectHeadersValid(types[0], headers[0],
-                                       types[1], headers[1]) ||
+  const auto vertex = static_cast<ScreenFxVertex>(
+      g_cur_sfx_vs_kind.load(std::memory_order_relaxed));
+  if (!g_cur_sfx_ps_hdr_ok.load(std::memory_order_relaxed) ||
+      !g_cur_sfx_vs_hdr_ok.load(std::memory_order_relaxed) ||
       vertex == ScreenFxVertex::kNone) {
     return;
   }
@@ -3263,52 +3242,119 @@ uint32_t Phase2dFlags() {
 
 
 
-// Guest render thread only: per-object cached debug-path classifier
-// (same pattern as ClassifySplineShader). Returns bit 0 = CAS editor PS,
-// bits 1-2 = traffic light family (1 = one, 2 = two).
-uint8_t ClassifyBoundShader(uint8_t* base, uint32_t obj) {
+// Guest render thread only: per-frame direct-mapped shader classifier.
+// Classifies CAS editor heartbeat, traffic-light family, Hall of Meat PS,
+// and ScreenFx VS/PS once per unique bound shader per frame so recycled
+// objects across streaming are never stale and draw hooks do zero guest
+// copies on the common path.
+struct BoundShaderInfo {
+  bool cas = false;
+  uint8_t traffic = 0;  // 0 = none, 1 = one, 2 = two
+  bool hom = false;
+  ScreenFxVariant sfx_ps = ScreenFxVariant::kNone;
+  bool sfx_ps_hdr_ok = false;
+  ScreenFxVertex sfx_vs = ScreenFxVertex::kNone;
+  bool sfx_vs_hdr_ok = false;
+};
+
+BoundShaderInfo ClassifyBoundShader(uint8_t* base, bool pixel, uint32_t obj) {
   if (obj < 0x10000) {
-    return 0;
+    return {};
   }
-  static std::unordered_map<uint32_t, uint8_t> cache;
-  auto it = cache.find(obj);
-  if (it != cache.end()) {
-    return it->second;
+  struct ShaderCacheSlot {
+    uint32_t obj = 0;
+    uint8_t pixel = 0;
+    uint64_t frame = UINT64_MAX;
+    BoundShaderInfo info = {};
+  };
+  constexpr size_t kShaderCacheSize = 512;
+  static ShaderCacheSlot s_cache[kShaderCacheSize];
+  const uint64_t cur_frame = g_guest_frame;
+  const size_t slot =
+      ((obj >> 4) ^ (uint32_t(pixel) * 257u)) & (kShaderCacheSize - 1);
+  if (s_cache[slot].obj == obj && s_cache[slot].pixel == uint8_t(pixel) &&
+      s_cache[slot].frame == cur_frame) {
+    return s_cache[slot].info;
   }
-  char text[97] = {};
-  if (!GuestTryCopy(text, base + obj + 0x54, 96)) {
-    return 0;  // not cached: unreadable now may be readable later
+
+  uint32_t type = 0;
+  if (!GuestTryLoadU32(base, obj, &type)) {
+    return {};  // not cached: unreadable now may be readable later
   }
-  text[96] = '\0';
-  const char* leaf = std::strrchr(text, '\\');
-  leaf = leaf ? leaf + 1 : text;
-  const bool cas =
-      std::strstr(leaf, "_nis") != nullptr &&
-      (std::strncmp(leaf, "cacstamp_", 9) == 0 || std::strncmp(leaf, "cac_", 4) == 0 ||
-       std::strncmp(leaf, "defaultcharacter_", 17) == 0);
-  const uint8_t traffic = std::strncmp(leaf, "trafficlight_one_", 17) == 0   ? 1
-                          : std::strncmp(leaf, "trafficlight_two_", 17) == 0 ? 2
-                                                                             : 0;
-  const uint8_t flags = uint8_t((cas ? 1u : 0u) | (traffic << 1));
-  if (cache.size() > 4096) {
-    cache.clear();
+
+  BoundShaderInfo info = {};
+  const auto classify_ps_path = [&](const char* path) {
+    const char* leaf = std::strrchr(path, '\\');
+    leaf = leaf ? leaf + 1 : path;
+    info.cas =
+        std::strstr(leaf, "_nis") != nullptr &&
+        (std::strncmp(leaf, "cacstamp_", 9) == 0 ||
+         std::strncmp(leaf, "cac_", 4) == 0 ||
+         std::strncmp(leaf, "defaultcharacter_", 17) == 0);
+    info.traffic = std::strncmp(leaf, "trafficlight_one_", 17) == 0   ? 1
+                   : std::strncmp(leaf, "trafficlight_two_", 17) == 0 ? 2
+                                                                      : 0;
+    info.hom = IsHallOfMeatPixelShader(path);
+    info.sfx_ps = ClassifyScreenFxPixelShader(path);
+  };
+
+  if (pixel) {
+    // F408 (pixel=true) binds the actual VS (type 6, path at +0x394).
+    // Guard +0x394 on type == 6 so smaller non-VS objects are never over-read.
+    if (type == 6) {
+      uint32_t header = 0;
+      if (GuestTryLoadU32(base, obj + kScreenFxVsHeaderOffset, &header) &&
+          ScreenFxVertexHeaderValid(type, header)) {
+        info.sfx_vs_hdr_ok = true;
+        char path[160] = {};
+        if (!GuestTryCopy(path, base + obj + kScreenFxVsPathOffset,
+                          sizeof(path) - 1)) {
+          return {};  // not cached: unreadable now may be readable later
+        }
+        info.sfx_vs = ClassifyScreenFxVertexShader(path);
+      }
+    } else {
+      char path[160] = {};
+      if (!GuestTryCopy(path, base + obj + kScreenFxPsPathOffset,
+                        sizeof(path) - 1)) {
+        return {};
+      }
+      classify_ps_path(path);
+    }
+  } else {
+    // F150 (pixel=false) binds the actual PS (type 7, path at +0x54).
+    uint32_t header = 0;
+    info.sfx_ps_hdr_ok =
+        GuestTryLoadU32(base, obj + kScreenFxPsHeaderOffset, &header) &&
+        ScreenFxPixelHeaderValid(type, header);
+    char path[160] = {};
+    if (!GuestTryCopy(path, base + obj + kScreenFxPsPathOffset,
+                      sizeof(path) - 1)) {
+      return {};  // not cached: unreadable now may be readable later
+    }
+    classify_ps_path(path);
   }
-  cache.emplace(obj, flags);
-  return flags;
+
+  s_cache[slot] = {obj, uint8_t(pixel), cur_frame, info};
+  return info;
 }
 
 void OnSetShader(bool pixel, uint32_t obj) {
   (pixel ? g_cur_ps_obj : g_cur_vs_obj).store(obj, std::memory_order_relaxed);
-  // Classify BOTH labels: the hook's pixel/vertex flags are SWAPPED
-  // relative to the real shader types (see ClassifySplineShader, which
-  // checks both trackers for the same reason); gating on `pixel` alone
-  // left the heartbeat dead (the *_nisPS debug paths arrive on the other
-  // label), which blackholed the startup-flow editor.
   uint8_t* base = g_guest_base.load(std::memory_order_relaxed);
-  const uint8_t flags = base != nullptr ? ClassifyBoundShader(base, obj) : 0;
+  const BoundShaderInfo info =
+      base != nullptr ? ClassifyBoundShader(base, pixel, obj) : BoundShaderInfo{};
   (pixel ? g_cur_ps_traffic : g_cur_vs_traffic)
-      .store(uint8_t(flags >> 1), std::memory_order_relaxed);
-  if ((flags & 1u) != 0) {
+      .store(info.traffic, std::memory_order_relaxed);
+  (pixel ? g_cur_ps_hom : g_cur_vs_hom).store(info.hom, std::memory_order_relaxed);
+  if (pixel) {
+    g_cur_sfx_vs_kind.store(uint8_t(info.sfx_vs), std::memory_order_relaxed);
+    g_cur_sfx_vs_hdr_ok.store(info.sfx_vs_hdr_ok, std::memory_order_relaxed);
+  } else {
+    g_cur_sfx_ps_kind.store(uint8_t(info.sfx_ps), std::memory_order_relaxed);
+    g_cur_sfx_ps_hdr_ok.store(info.sfx_ps_hdr_ok, std::memory_order_relaxed);
+  }
+  if (info.cas) {
     g_cas_ps_last_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count(),
@@ -3569,17 +3615,9 @@ void CaptureHairTint(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
 // c15.w/c14.z [+ the editor row shift]) also carry default-hair spec/rim.
 // Hair uses SH rows0..2 for world-shadow transforms and tintA.w for its floor.
 namespace {
-bool ActiveHallOfMeatShader(uint8_t* base) {
-  const auto is_hom = [&](uint32_t obj) {
-    if (obj < 0x10000) return false;
-    char path[160] = {};
-    if (!GuestTryCopy(path, base + obj + 0x54, sizeof(path) - 1)) return false;
-    // Shader objects may be recycled during streaming; a pointer-only
-    // positive/negative cache would misclassify a reused object.
-    return IsHallOfMeatPixelShader(path);
-  };
-  return is_hom(g_cur_ps_obj.load(std::memory_order_relaxed)) ||
-         is_hom(g_cur_vs_obj.load(std::memory_order_relaxed));
+bool ActiveHallOfMeatShader(uint8_t* /*base*/) {
+  return g_cur_ps_hom.load(std::memory_order_relaxed) ||
+         g_cur_vs_hom.load(std::memory_order_relaxed);
 }
 }  // namespace
 
