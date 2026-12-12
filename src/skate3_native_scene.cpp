@@ -8445,6 +8445,28 @@ void Publish2dDraws(uint8_t* base) {
     }
     published.push_back(std::move(d));
   }
+  // Magazine cover screen: the game submits the 504x640 card quad (the composed cover) LAST at z 0.0 and
+  // every other element of that screen (masthead, labels, icons) at z 0.5, keeping them in front with the
+  // depth test; this replay has no depth, so the card covered them and the masthead never showed (the
+  // cover's own compose, read back from the screenshot target, is the frame art + photo + skull + name,
+  // without a masthead). When the card quad is in the frame, replay back to front by z (stable: equal z
+  // keeps submission order).
+  {
+    const auto quad_z = [](const Draw2d& p) {
+      float z = 0.0f;
+      if (p.stride == 28 && p.verts.size() >= 12) {
+        std::memcpy(&z, p.verts.data() + 8, 4);
+      }
+      return z;
+    };
+    const bool card_screen = std::any_of(published.begin(), published.end(), [](const Draw2d& p) {
+      return (p.fetch[2] & 0x03FFFFFFu) == 0x004FE1F7u && p.src_stride == 24;
+    });
+    if (card_screen) {
+      std::stable_sort(published.begin(), published.end(),
+                       [&](const Draw2d& a, const Draw2d& b) { return quad_z(a) < quad_z(b); });
+    }
+  }
   std::lock_guard<std::mutex> lock(g_2d_mutex);
   g_scene_2d = std::move(published);
   ++g_scene_2d_generation;
