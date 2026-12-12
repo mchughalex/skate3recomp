@@ -6266,6 +6266,38 @@ void QuatSlerp(const float a[4], const float b_in[4], float t, float out[4]) {
   for (int i = 0; i < 4; ++i) out[i] *= inv;
 }
 
+// Camera world position from a guest view matrix (row-vector convention:
+// rows 0..2 the rotation, row 3 the translation t): the point the view maps to
+// the origin, c = -t * R^-1. The exact inverse, not -t * R^T: the game's
+// camera shake (sub_828F2410) builds its rotation from a quaternion whose w is
+// sqrt(1 - |v|) instead of sqrt(1 - |v|^2), so a shaken camera's rotation is a
+// few tenths of a percent off orthonormal. The game draws with that view as it
+// is (camera exactly at the authored eye); -t * R^T puts it off by that error
+// times the distance from the world origin (metres in intros and cutscenes far
+// from the origin), and lighting, fog, sorting and the camera smoothing then
+// use the wrong position. Costs a 3x3 determinant (~30 flops) per call. A
+// singular rotation keeps the transpose.
+void CameraPosFromView(const float v[16], float c[3]) {
+  const double m00 = v[0], m01 = v[1], m02 = v[2], m10 = v[4], m11 = v[5],
+               m12 = v[6], m20 = v[8], m21 = v[9], m22 = v[10];
+  const double c00 = m11 * m22 - m12 * m21, c01 = m12 * m20 - m10 * m22,
+               c02 = m10 * m21 - m11 * m20;
+  const double det = m00 * c00 + m01 * c01 + m02 * c02;
+  if (!(std::fabs(det) > 1e-9)) {
+    for (int j = 0; j < 3; ++j) {
+      c[j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+    }
+    return;
+  }
+  const double inv[3][3] = {
+      {c00 / det, (m02 * m21 - m01 * m22) / det, (m01 * m12 - m02 * m11) / det},
+      {c01 / det, (m00 * m22 - m02 * m20) / det, (m02 * m10 - m00 * m12) / det},
+      {c02 / det, (m01 * m20 - m00 * m21) / det, (m00 * m11 - m01 * m10) / det}};
+  for (int k = 0; k < 3; ++k) {
+    c[k] = float(-(v[12] * inv[0][k] + v[13] * inv[1][k] + v[14] * inv[2][k]));
+  }
+}
+
 struct CamPose {
   double t = 0.0;
   float q[4] = {0, 0, 0, 1};  // view rotation (rows 0..2)
@@ -6602,10 +6634,10 @@ bool UpdateFreecam(FrameScene& scene, const float cam_view[16], double now) {
     const float f0[3] = {cam_view[2], cam_view[6], cam_view[10]};
     fc.yaw = std::atan2(double(f0[0]), double(f0[2]));
     fc.pitch = std::asin(std::clamp(double(f0[1]), -1.0, 1.0));
+    float pos0[3];
+    CameraPosFromView(cam_view, pos0);
     for (int j = 0; j < 3; ++j) {
-      fc.pos[j] = -(cam_view[12] * cam_view[j * 4 + 0] +
-                    cam_view[13] * cam_view[j * 4 + 1] +
-                    cam_view[14] * cam_view[j * 4 + 2]);
+      fc.pos[j] = pos0[j];
     }
     // Right candidate cross(world_up, forward) = (f.z, 0, -f.x): its sign
     // against the live right column fixes the basis handedness.
@@ -6895,10 +6927,7 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
       CamPose p;
       p.t = s.t;
       QuatFromView(s.view, p.q);
-      for (int j = 0; j < 3; ++j) {
-        p.c[j] = -(s.view[12] * s.view[j * 4 + 0] + s.view[13] * s.view[j * 4 + 1] +
-                   s.view[14] * s.view[j * 4 + 2]);
-      }
+      CameraPosFromView(s.view, p.c);
       push_pose(p);
     }
     s_pending.clear();
@@ -9762,16 +9791,13 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
   }
   // Camera position from the view matrix (+0x20, row-vector convention):
-  // cam = -t * R^T.
+  // cam = -t * R^-1 (CameraPosFromView: a shaken camera's R is not
+  // orthonormal).
   float cam_view[16];
   for (int i = 0; i < 16; ++i) {
     cam_view[i] = LoadGuestF32(base, viewcam + 0x20 + i * 4);
   }
-  for (int j = 0; j < 3; ++j) {
-    scene.cam_pos[j] =
-        -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-          cam_view[14] * cam_view[j * 4 + 2]);
-  }
+  CameraPosFromView(cam_view, scene.cam_pos);
   // The game's projection uses a negative x scale which already yields
   // correct D3D NDC orientation; use the view*proj matrix as captured.
   // (Negating column 0 here mirrors the image left-right.)
@@ -10413,11 +10439,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         for (int i = 0; i < 16; ++i) {
           g_synpan_proj0[i] = LoadGuestF32(base, viewcam + 0x60 + i * 4);
         }
-        for (int j = 0; j < 3; ++j) {
-          g_synpan_c0[j] =
-              -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-                cam_view[14] * cam_view[j * 4 + 2]);
-        }
+        CameraPosFromView(cam_view, g_synpan_c0);
         g_synpan_t0 = syn_now;
         g_synpan_step_phase = 0.0;
         g_synpan_ema_dt = 0.0;
