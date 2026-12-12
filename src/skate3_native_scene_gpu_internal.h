@@ -983,8 +983,17 @@ struct RendererState {
   // zero) instead of the whole static item list. Reset on re-prime (clear).
   // Render thread only.
   std::unordered_set<uint64_t> world_shadow_drawn;
-  static constexpr uint32_t kUiRegionSize = 1u << 20;
+  // Per-frame vertex space shared, in draw order, by the in-world neon
+  // splines (route ribbons, waypoint beams) and every 2D draw (HUD, menus).
+  // kUiRegions frames rotate through the ring. ui_region_size starts at
+  // kUiRegionMin and doubles (up to kUiRegionMax) when a frame needs more: a
+  // long race route's ribbons filled the fixed 1 MB, and the HUD and pause menu
+  // text, drawn last, were dropped.
+  static constexpr uint32_t kUiRegionMin = 1u << 20;
+  static constexpr uint32_t kUiRegionMax = 32u << 20;
   static constexpr uint32_t kUiRegions = 8;
+  uint32_t ui_region_size = kUiRegionMin;
+  uint64_t ui_region_want = 0;  // bytes a frame asked for beyond the region (grows the next frame)
   nrhi::Buffer* ui_ring = nullptr;
   uint8_t* ui_ring_cpu = nullptr;
   // Last successfully resolved words-key per streamed-art site
