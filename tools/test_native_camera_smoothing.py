@@ -96,6 +96,9 @@ void AddStray(std::vector<Sample>& samples, const std::function<Truth(double)>& 
   std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.t < b.t; });
 }
 
+// Adaptive smoothing strength per frame (time since t0), when a scenario sets one.
+std::function<double(double)> g_scale_at;
+
 // 60 Hz frames: drain the samples due, read the latest COMPLETED camera as the frame
 // camera (never a stray), smooth, print t cam smoothed events raw.
 void Run(const std::vector<Sample>& samples, double t0, double t1) {
@@ -120,6 +123,7 @@ void Run(const std::vector<Sample>& samples, double t0, double t1) {
     QuatFromView(view, pose.q);
     std::memcpy(pose.c, frame.c, sizeof(pose.c));
     float raw_vp[16], raw_cam[3], vp[16], cam[3];
+    if (g_scale_at) g_smooth_scale = g_scale_at(now - t0);
     ComposeViewProj(pose, kProj, raw_vp, raw_cam);
     // Unsmoothed frames keep the game's camera, as BuildFrameScene does.
     std::memcpy(vp, raw_vp, sizeof(vp));
@@ -178,6 +182,13 @@ int main(int argc, char** argv) {
   else if (name == "big_stray") { samples = Ticks(straight, t0, t1); AddStray(samples, straight, at + 0.0012, 7.0f, 0.0f, 0.0f); }
   else if (name == "cut") samples = Ticks(cut, t0, t1);
   else if (name == "orbit") samples = Ticks(orbit, t0, t1);
+  else if (name == "k0") {  // adaptive smoothing at rest: the game's own camera
+    samples = Bursts(straight, t0, t1, {});
+    g_scale_at = [](double) { return 0.0; };
+  } else if (name == "ramp") {  // ...building up to half the full smoothing at 1.0 s
+    samples = Bursts(straight, t0, t1, {});
+    g_scale_at = [](double u) { return u < 1.0 ? 0.0 : std::min(0.5, (u - 1.0) * 0.024 * 60.0); };
+  }
   else return 2;
   Run(samples, t0, t1);
   return 0;
@@ -210,7 +221,7 @@ def run_scenarios(scene_text, work):
     subprocess.run([compiler, '-std=c++20', '-O2', '-I', str(ROOT / 'src'), str(source), '-o', str(binary)], check=True)
     out = {}
     for name in ('steady', 'late', 'late_stray', 'big_stray', 'cut', 'orbit', 'dam', 'dam_stray',
-                 'glitch', 'glitch_cut', 'snap'):
+                 'glitch', 'glitch_cut', 'snap', 'k0', 'ramp'):
         text = subprocess.run([str(binary), name], capture_output=True, text=True, check=True).stdout
         rows = []
         for line in text.splitlines():
@@ -329,9 +340,22 @@ class CameraSmoothingTest(unittest.TestCase):
         self.assertEqual(len(turns), 1, turns)
         self.assertTrue(1.5 <= turns[0] <= 1.5 + 0.06 + 1 / 60, turns)
         self.assertFalse(any(r[3] & (RING_TURN | RING_JUMP) for r in settled(runs['orbit'])))
+        # Adaptive smoothing at strength 0 is the game's own camera; building up to half
+        # strength never jumps (no frame moves more than the game's own frames do) and
+        # settles about half the full delay (~21 ms at 9.2 m/s = 0.19 m) behind.
+        dist = lambda a, b: sum((p - q) ** 2 for p, q in zip(a, b)) ** .5
+        k0 = [dist(r[1], r[4]) for r in settled(runs['k0'])]
+        self.assertLess(max(k0), 0.001, max(k0))
+        ramp = runs['ramp']
+        moves = [dist(b[1], a[1]) for a, b in zip(ramp, ramp[1:]) if b[0] > 0.3]
+        raw_moves = [dist(b[4], a[4]) for a, b in zip(ramp, ramp[1:]) if b[0] > 0.3]
+        self.assertLess(max(moves), 1.2 * max(raw_moves), (max(moves), max(raw_moves)))
+        behind = [dist(r[1], r[4]) for r in ramp if r[0] > 1.8]
+        self.assertTrue(0.12 < min(behind) and max(behind) < 0.27, (min(behind), max(behind)))
         print('PASS camera smoothing: stray samples (3.5 m late-sim, 7 m past the cut limit, 0.8 m at 35 m/s) '
               'move nothing; real cuts (10 m ahead, 40 m sideways at 300 m/s, a 34 deg snap) restart within the hold; '
-              '360 deg/s orbit, shake, 35 m/s and 300 m/s catch-up bursts keep every sample')
+              '360 deg/s orbit, shake, 35 m/s and 300 m/s catch-up bursts keep every sample; adaptive smoothing '
+              'at 0 is the game camera and builds to half strength without a jump')
 
 
 if __name__ == '__main__':

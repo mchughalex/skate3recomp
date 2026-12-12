@@ -529,6 +529,13 @@ bool Enabled();
 // True once frame-global outdoor shadow rows have been captured.
 bool HasValidShadowRows();
 
+// Steady-clock time (ns since the clock's epoch) the next BuildFrameScene's
+// camera re-timing treats as "now": the frame pacer's beat plus the average
+// beat-to-build offset, so the smoothed camera advances evenly per frame
+// although the build runs a variable time into each frame. 0 = the build's
+// own start time (guest render thread).
+void SetFrameClockNs(int64_t ns);
+
 // Host settings-overlay backdrop: while the SDK settings menu is open, run
 // the game's own popup blur chain (FrameScene::ui_blur) over every finished
 // frame; the game issues no popup blur of its own then. The overlay draws

@@ -5,6 +5,7 @@
 // skate3_native_scene_state.h.
 
 #include "skate3_native_scene.h"
+#include "skate3_native_render.h"
 #include "skate3_benchmark.h"
 #include "skate3_freecam_input.h"
 
@@ -6320,6 +6321,8 @@ struct CamPose {
 // all the sim stepping on the skater ("he definitively judders now").
 double g_smooth_play = 0.0;
 bool g_smooth_active = false;
+int64_t g_frame_clock_ns = 0;  // see SetFrameClockNs
+void SetFrameClockNs(int64_t ns) { g_frame_clock_ns = ns; }
 // Last pose SmoothCamera produced (guest render thread), read by the
 // synthetic-pan probe (mode 3) to measure reconstruction error against the
 // known ideal pose.
@@ -6933,6 +6936,11 @@ bool LoadingOrFrontendActive() {
 // their pose rings with it instead of the frame time avoids the same
 // aliasing. See the frame camera in SmoothCamera.
 double g_latest_cam_tick = 0.0;
+// Share of the full smoothing delay and filter applied this frame while it
+// eases in or out (0 = the game's own frame, 1 = full;
+// skate3::native_render::MotionSmoothingScale), shared by the camera
+// (SmoothCamera) and the actors (InterpolateDynamicItems).
+double g_smooth_scale = 1.0;
 // This frame's camera smoothing events (CameraEvent bits), for the log and
 // tools/test_native_camera_smoothing.py.
 enum CameraEvent : uint32_t {
@@ -7282,10 +7290,15 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
   s_last_now = now;
   // Boxcar pose filter (see below): the playback point must lag far enough
   // that the CENTERED window has ring samples on both sides.
-  const double filter_w = std::clamp(
+  const double full_filter_w = std::clamp(
       REXCVAR_GET(skate3_native_render_scene_smooth_camera_filter_ms), 0.0, 200.0) *
       1e-3;
-  const double lag = std::max(2.0 * s_period, filter_w * 0.5 + s_period);
+  // Adaptive smoothing scales the delay and the filter together (the window's
+  // newest tap stays at or behind the newest sample): at 0 the playback point
+  // is the newest camera, the game's own frame.
+  const double scale = std::clamp(g_smooth_scale, 0.0, 1.0);
+  const double filter_w = full_filter_w * scale;
+  const double lag = std::max(2.0 * s_period, full_filter_w * 0.5 + s_period) * scale;
   const double target = s_ring[s_end].t - lag;
   if (!s_play_valid) {
     s_play = target;
@@ -7306,6 +7319,9 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
   // settles exactly onto the raw stop pose and every later handoff is
   // seamless.
   s_play = std::min(s_play, s_ring[s_end].t);
+  if (scale <= 0.0) {
+    s_play = target;  // no smoothing this frame: exactly the newest camera
+  }
 
   // Evaluate the piecewise-linear pose signal at an arbitrary time by
   // bracketing in the ring (samples are time-ordered oldest -> newest) and
@@ -8052,7 +8068,7 @@ void InterpolateDynamicItems(uint8_t* base, FrameScene& scene, double now) {
     // blur), the trade the game's own 60 Hz presentation makes anyway.
     const double filter_w = std::clamp(
         REXCVAR_GET(skate3_native_render_scene_smooth_camera_filter_ms), 0.0, 200.0) *
-        1e-3;
+        1e-3 * std::clamp(g_smooth_scale, 0.0, 1.0);
     // Per-entity playback point. Entities whose own pose stream is SLOWER
     // than the 60 Hz character cadence (traffic vehicles tick on their own
     // sim rate) pin the shared playback clock past their newest sample;
@@ -10525,7 +10541,12 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   if (viewcam != 0) {
     g_sampler_viewcam.store(viewcam, std::memory_order_relaxed);
   }
-  if (REXCVAR_GET(skate3_native_render_scene_smooth_camera)) {
+  // Not smoothed unless SmoothCamera says so this frame (the retimed drop
+  // reads it).
+  g_smooth_active = false;
+  if (REXCVAR_GET(skate3_native_render_scene_smooth_camera) &&
+      skate3::native_render::MotionSmoothingWanted()) {
+    g_smooth_scale = skate3::native_render::MotionSmoothingScale();
     // Publish the ViewCamera for the ~1 kHz sampler thread and make sure it
     // runs (see CamSamplerLoop).
     g_sampler_viewcam.store(viewcam, std::memory_order_relaxed);
@@ -10534,8 +10555,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     for (int i = 0; i < 16; ++i) {
       proj[i] = LoadGuestF32(base, viewcam + 0x60 + i * 4);
     }
+    // Camera re-timing clock (see SetFrameClockNs).
     const double now_s =
-        std::chrono::duration<double>(build_t0.time_since_epoch()).count();
+        g_frame_clock_ns != 0
+            ? double(g_frame_clock_ns) * 1e-9
+            : std::chrono::duration<double>(build_t0.time_since_epoch()).count();
     // Auto-armed bone-signal recordings (diagnosis, see the cvar): first
     // window ~30 s after the scene comes up, re-armed every 90 s, 3 max.
     {
