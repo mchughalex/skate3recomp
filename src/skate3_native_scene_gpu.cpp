@@ -171,6 +171,7 @@ REXCVAR_DECLARE(int32_t, skate3_native_render_scene_warmup_min_items);
 REXCVAR_DECLARE(std::string, skate3_native_render_scene_trace_mesh);
 REXCVAR_DECLARE(std::string, skate3_native_render_scene_trace_2d);
 REXCVAR_DECLARE(std::string, skate3_native_render_snapshot_dir);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_worker_texture_views);
 
 #if (defined(REX_HAS_D3D12) && REX_HAS_D3D12) || (defined(REX_HAS_VULKAN) && REX_HAS_VULKAN)
 
@@ -576,6 +577,15 @@ struct StagedTexCommit {
 };
 thread_local StagedTexCommit* g_tex_stage_out = nullptr;
 
+nrhi::TextureViewDesc StagedTextureViewDesc(const StagedTexCommit& sc) {
+  nrhi::TextureViewDesc vd;
+  vd.format = sc.srv_format;
+  for (uint32_t c = 0; c < 4; ++c) vd.swizzle[c] = sc.swizzle[c];
+  vd.dimension = sc.cube ? nrhi::ViewDimension::kCube : nrhi::ViewDimension::k2D;
+  vd.mip_levels = sc.cube ? sc.cube_mip_levels : sc.mip_count;
+  return vd;
+}
+
 // Render-thread half: record the staged upload's copies + barrier, create
 // the SRV, mark the texture live. On view-creation failure the texture stays
 // invalid (renders white; the backend-managed views make this near-impossible).
@@ -598,21 +608,21 @@ void CommitStagedGuestTexture(const NativeGuestOutputRenderContext& context,
   // deferred until the recorded submission completes.
   g_r.device->DestroyDeferred(gt.upload);
   gt.upload = nullptr;
-  nrhi::TextureViewDesc vd;
-  vd.format = sc.srv_format;
-  for (uint32_t c = 0; c < 4; ++c) {
-    vd.swizzle[c] = sc.swizzle[c];
-  }
-  if (sc.cube) {
-    vd.dimension = nrhi::ViewDimension::kCube;
-    vd.mip_levels = sc.cube_mip_levels;
-  } else {
-    vd.dimension = nrhi::ViewDimension::k2D;
-    vd.mip_levels = sc.mip_count;
+  if (!sc.cube) {
     gt.srv_format = sc.srv_format;
     gt.srv_mips = sc.mip_count;
   }
-  gt.srv = g_r.device->CreateTextureView(gt.texture, vd);
+  // A decode worker may have created the view already (see
+  // PrepareStagedTextureView); otherwise create it here.
+  if (gt.srv == nullptr) {
+    gt.srv = g_r.device->CreateTextureView(gt.texture, StagedTextureViewDesc(sc));
+  } else {
+    static bool logged = false;  // render thread only
+    if (!logged) {
+      logged = true;
+      REXLOG_INFO("native-scene: Vulkan texture views prepared on decode workers");
+    }
+  }
   if (gt.srv == nullptr) {
     gt.valid = false;
     return;
@@ -636,6 +646,34 @@ struct StagedTexResult {
   // 2D/HUD overlay origin: skip the stability verify (see PrewarmEntry::ui).
   bool ui = false;
 };
+
+// Decode worker, right after a successful staged decode and before the
+// result is visible to the render thread (skate3_native_render_scene_worker_texture_views):
+// create the texture's view here. On Vulkan the render thread's
+// vkCreateImageView at commit waited on the driver lock the workers hold
+// while they create images (~15 ms a frame at Downtown's streaming
+// thresholds, the guest stalled 34-50 ms). D3D12 (cheap descriptor writes)
+// and animated UI keep the commit path. Copies, barriers and the stability
+// verify still happen at commit; an early view never makes the texture valid
+// or exposes an unfinished upload.
+void PrepareStagedTextureView(nrhi::Device* device, StagedTexResult& tr) {
+  if (tr.valid && !tr.ui && REXCVAR_GET(skate3_native_render_scene_worker_texture_views) &&
+      device->backend() == nrhi::Backend::kVulkan) {
+    tr.gt.srv = device->CreateTextureViewAsync(tr.gt.texture, StagedTextureViewDesc(tr.commit));
+  }
+}
+
+// A staged texture may already own a prepared view: retire it with the
+// texture when verification fails or another result wins the race into the
+// cache. All discard sites run on the render thread.
+void DiscardStagedTexture(GuestTexture& gt) {
+  g_r.device->DestroyDeferred(gt.srv);
+  g_r.device->DestroyDeferred(gt.texture);
+  g_r.device->DestroyDeferred(gt.upload);
+  gt.srv = nullptr;
+  gt.texture = nullptr;
+  gt.upload = nullptr;
+}
 struct PrewarmResult {
   DrawItem item;
   MeshBuffers buffers;
@@ -4855,6 +4893,7 @@ void ProcessPrewarmEntry(uint8_t* base, const PrewarmEntry& e) {
     g_tex_stage_out = &tr.commit;
     tr.valid = EnsureGuestTextureFromWords(stage_ctx, base, e.words, tr.gt);
     g_tex_stage_out = nullptr;
+    PrepareStagedTextureView(stage_ctx.device, tr);
     PrewarmResult res;
     res.item.mesh = 0;
     res.mesh_valid = false;
@@ -4876,6 +4915,7 @@ void ProcessPrewarmEntry(uint8_t* base, const PrewarmEntry& e) {
     g_tex_stage_out = &tr.commit;
     tr.valid = EnsureGuestCubeTexture(stage_ctx, base, e.tex, tr.gt);
     g_tex_stage_out = nullptr;
+    PrepareStagedTextureView(stage_ctx.device, tr);
     PrewarmResult res;
     res.item.mesh = 0;  // texture-only result (DrawItem::mesh has no default)
     res.mesh_valid = false;
@@ -4965,6 +5005,7 @@ void ProcessPrewarmEntry(uint8_t* base, const PrewarmEntry& e) {
     g_tex_stage_out = &tr.commit;
     tr.valid = EnsureGuestTextureFromWords(stage_ctx, base, words, tr.gt);
     g_tex_stage_out = nullptr;
+    PrepareStagedTextureView(stage_ctx.device, tr);
     if (!tr.valid) {
       std::memcpy(tr.gt.fetch_words, words, sizeof(tr.gt.fetch_words));
     }
@@ -5235,14 +5276,7 @@ void PrewarmCommit(const NativeGuestOutputRenderContext& context,
       if (t.valid && !t.cube && !t.ui && verify_base != nullptr &&
           t.gt.payload_addr != 0 &&
           SampleProbeFingerprint(verify_base, t.gt) != t.gt.payload_fp) {
-        if (t.gt.texture) {
-          g_r.device->DestroyDeferred(t.gt.texture);
-          t.gt.texture = nullptr;
-        }
-        if (t.gt.upload) {
-          g_r.device->DestroyDeferred(t.gt.upload);
-          t.gt.upload = nullptr;
-        }
+        DiscardStagedTexture(t.gt);
         t.valid = false;
         t.verify_failed = true;
         g_heal_verify_fail.fetch_add(1, std::memory_order_relaxed);
@@ -5253,8 +5287,7 @@ void PrewarmCommit(const NativeGuestOutputRenderContext& context,
         // negative-caches like the old inline path did.
         auto cit = g_r.cube_textures.find(t.key);
         if (cit != g_r.cube_textures.end() && cit->second.valid) {
-          if (t.gt.texture) g_r.device->DestroyDeferred(t.gt.texture);
-          if (t.gt.upload) g_r.device->DestroyDeferred(t.gt.upload);
+          DiscardStagedTexture(t.gt);
           continue;
         }
         if (cit != g_r.cube_textures.end()) {
@@ -5311,8 +5344,7 @@ void PrewarmCommit(const NativeGuestOutputRenderContext& context,
               // confirmation toward "genuinely uniform content".
               ++wit->second.nb_redecodes;
             }
-            if (t.gt.texture) g_r.device->DestroyDeferred(t.gt.texture);
-            if (t.gt.upload) g_r.device->DestroyDeferred(t.gt.upload);
+            DiscardStagedTexture(t.gt);
             continue;
           }
           if (t.valid && wit->second.valid) {
@@ -5379,8 +5411,7 @@ void PrewarmCommit(const NativeGuestOutputRenderContext& context,
       }
       // No words key and not a cube: an empty/failed stage slot; release
       // whatever it carries (nothing routes to it).
-      if (t.gt.texture) g_r.device->DestroyDeferred(t.gt.texture);
-      if (t.gt.upload) g_r.device->DestroyDeferred(t.gt.upload);
+      DiscardStagedTexture(t.gt);
     }
     g_prewarm_done.fetch_add(1, std::memory_order_relaxed);
   }

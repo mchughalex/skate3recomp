@@ -1006,6 +1006,14 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_retain_offscreen, true, "Skate 3"
                     "edges during pans/traversal. Items the guest frustum can see "
                     "but stopped submitting (LOD switch, despawn) drop immediately.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_worker_texture_views, true, "Skate 3",
+                    "Vulkan: create each streamed texture's view on the decode worker that "
+                    "created the texture (Device::CreateTextureViewAsync) instead of on the "
+                    "render thread at commit. On the render thread vkCreateImageView waits "
+                    "on the driver lock the workers hold while they create images, and a "
+                    "burst of streamed textures stalled frames (34-50 ms at Downtown's "
+                    "streaming thresholds). Off = create views at commit.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_tex_revalidate, true, "Skate 3",
                     "Re-fingerprint cached texture payloads every 16 frames and "
                     "re-decode on change (heals late-composed lightmap pages)")
