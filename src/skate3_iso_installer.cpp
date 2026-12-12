@@ -29,7 +29,8 @@
 #include <rex/ui/window_win.h>
 #elif defined(__APPLE__)
 #else
-#include <gtk/gtk.h>
+#include "skate3_file_dialog.h"
+#include <rex/ui/windowed_app_context_sdl.h>
 #endif
 
 namespace skate3 {
@@ -107,38 +108,12 @@ std::filesystem::path PickIsoFile() {
 }
 #else
 std::filesystem::path PickIsoFile() {
-  GtkWidget* dialog = gtk_file_chooser_dialog_new(
-      "Select Skate 3 Xbox 360 ISO", nullptr, GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel",
-      GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, nullptr);
-  if (!dialog) {
-    return {};
-  }
-
-  GtkFileFilter* iso_filter = gtk_file_filter_new();
-  gtk_file_filter_set_name(iso_filter, "Xbox 360 ISO (*.iso)");
-  gtk_file_filter_add_pattern(iso_filter, "*.iso");
-  gtk_file_filter_add_pattern(iso_filter, "*.ISO");
-  gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), iso_filter);
-
-  GtkFileFilter* all_filter = gtk_file_filter_new();
-  gtk_file_filter_set_name(all_filter, "All files");
-  gtk_file_filter_add_pattern(all_filter, "*");
-  gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all_filter);
-
-  std::filesystem::path result;
-  if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-    char* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-    if (filename) {
-      result = filename;
-      g_free(filename);
-    }
-  }
-
-  gtk_widget_destroy(dialog);
-  while (gtk_events_pending()) {
-    gtk_main_iteration_do(FALSE);
-  }
-  return result;
+  static const SDL_DialogFileFilter kFilters[] = {
+      {"Xbox 360 ISO (*.iso)", "iso;ISO"},
+      {"All files", "*"},
+  };
+  return skate3::ShowOpenFileDialogSDL("Select Skate 3 Xbox 360 ISO", kFilters,
+                                        int(std::size(kFilters)));
 }
 #endif
 
@@ -528,9 +503,7 @@ bool RunRexglueIsoInstallWizardBlocking(rex::ui::WindowedAppContext& app_context
       window->RequestPaint();
     }
 #if !defined(__APPLE__)
-    while (gtk_events_pending()) {
-      gtk_main_iteration_do(FALSE);
-    }
+    static_cast<rex::ui::SDLWindowedAppContext&>(app_context).PumpEvents();
 #endif
 #endif
     std::this_thread::sleep_for(std::chrono::milliseconds(16));

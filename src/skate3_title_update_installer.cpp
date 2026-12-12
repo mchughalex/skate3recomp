@@ -38,7 +38,8 @@
 #else
 #include <sys/wait.h>
 
-#include <gtk/gtk.h>
+#include "skate3_file_dialog.h"
+#include <rex/ui/windowed_app_context_sdl.h>
 #endif
 
 REXCVAR_DEFINE_STRING(skate3_title_update_url,
@@ -613,32 +614,11 @@ std::filesystem::path PickTitleUpdateFile() {
 }
 #else
 std::filesystem::path PickTitleUpdateFile() {
-  GtkWidget* dialog = gtk_file_chooser_dialog_new(
-      "Select the Skate 3 Title Update 3 package", nullptr, GTK_FILE_CHOOSER_ACTION_OPEN,
-      "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, nullptr);
-  if (!dialog) {
-    return {};
-  }
-
-  GtkFileFilter* all_filter = gtk_file_filter_new();
-  gtk_file_filter_set_name(all_filter, "All files");
-  gtk_file_filter_add_pattern(all_filter, "*");
-  gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all_filter);
-
-  std::filesystem::path result;
-  if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-    char* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-    if (filename) {
-      result = filename;
-      g_free(filename);
-    }
-  }
-
-  gtk_widget_destroy(dialog);
-  while (gtk_events_pending()) {
-    gtk_main_iteration_do(FALSE);
-  }
-  return result;
+  static const SDL_DialogFileFilter kFilters[] = {
+      {"All files", "*"},
+  };
+  return skate3::ShowOpenFileDialogSDL("Select the Skate 3 Title Update 3 package", kFilters,
+                                        int(std::size(kFilters)));
 }
 #endif
 
@@ -901,9 +881,7 @@ bool RunTitleUpdateInstallWizardBlocking(rex::ui::WindowedAppContext& app_contex
       window->RequestPaint();
     }
 #if !defined(__APPLE__)
-    while (gtk_events_pending()) {
-      gtk_main_iteration_do(FALSE);
-    }
+    static_cast<rex::ui::SDLWindowedAppContext&>(app_context).PumpEvents();
 #endif
 #endif
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
