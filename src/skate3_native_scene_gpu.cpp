@@ -3487,7 +3487,7 @@ bool EnsureHeapsAndRings(const NativeGuestOutputRenderContext& context) {
 
   if (!g_r.ui_ring) {
     g_r.ui_ring = CreateUploadBuffer(
-        device, size_t(RendererState::kUiRegionSize) * RendererState::kUiRegions);
+        device, size_t(g_r.ui_region_size) * RendererState::kUiRegions);
     g_r.ui_ring_cpu = g_r.ui_ring
                           ? static_cast<uint8_t*>(device->Map(g_r.ui_ring))
                           : nullptr;
@@ -3496,6 +3496,49 @@ bool EnsureHeapsAndRings(const NativeGuestOutputRenderContext& context) {
       return false;
     }
   }
+  return true;
+}
+
+// Grows the per-frame vertex region (see RendererState::ui_region_size) so one
+// frame's `need` bytes fit with a quarter to spare: doubling, at most
+// kUiRegionMax. A new ring replaces the old one, which retires with this
+// submission (frames still in flight keep reading it). Never shrinks during a
+// session.
+bool GrowUiRing(nrhi::Device* device, uint64_t need, uint64_t spline_bytes,
+                size_t spline_draws, uint64_t twod_bytes, size_t twod_draws) {
+  uint64_t size = g_r.ui_region_size;
+  while (size < need + need / 4 && size < RendererState::kUiRegionMax) {
+    size *= 2;
+  }
+  if (size <= g_r.ui_region_size || g_r.ui_ring == nullptr) {
+    return false;
+  }
+  nrhi::Buffer* ring =
+      CreateUploadBuffer(device, size_t(size) * RendererState::kUiRegions);
+  uint8_t* cpu = ring != nullptr ? static_cast<uint8_t*>(device->Map(ring)) : nullptr;
+  if (cpu == nullptr) {
+    if (ring != nullptr) {
+      device->DestroyDeferred(ring);
+    }
+    static bool s_warned = false;
+    if (!s_warned) {
+      s_warned = true;
+      REXLOG_WARN(
+          "native-scene: could not grow the per-frame vertex space to {} MB; "
+          "draws past {} MB drop",
+          size >> 20, g_r.ui_region_size >> 20);
+    }
+    return false;
+  }
+  device->DestroyDeferred(g_r.ui_ring);
+  g_r.ui_ring = ring;
+  g_r.ui_ring_cpu = cpu;
+  REXLOG_INFO(
+      "native-scene: per-frame vertex space for splines and 2D grown {} -> {} MB "
+      "(a frame needs {} KB: splines {} KB in {} draws, 2D {} KB in {} draws)",
+      g_r.ui_region_size >> 20, size >> 20, need >> 10, spline_bytes >> 10,
+      spline_draws, twod_bytes >> 10, twod_draws);
+  g_r.ui_region_size = uint32_t(size);
   return true;
 }
 
@@ -10913,9 +10956,34 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     return it->second.valid ? &it->second : &g_r.white;
   };
-  const uint32_t ui_region =
-      uint32_t(frame_number % RendererState::kUiRegions) * RendererState::kUiRegionSize;
+  // Size the frame's vertex region before any pass takes from it: the
+  // published splines and 2D draws are known now (a publish landing between
+  // these reads and a pass's own snapshot is caught by ui_requested below and
+  // grows the next frame).
+  if (g_r.ui_ring_cpu != nullptr) {
+    uint64_t spline_b = 0, twod_b = 0;
+    size_t spline_n = 0, twod_n = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      for (const SplineDraw& s : g_scene_spline) {
+        spline_b += s.verts.size();
+      }
+      spline_n = g_scene_spline.size();
+      for (const Draw2d& d : g_scene_2d) {
+        twod_b += d.verts.size();
+      }
+      twod_n = g_scene_2d.size();
+    }
+    const uint64_t need = std::max(spline_b + twod_b, g_r.ui_region_want);
+    g_r.ui_region_want = 0;
+    if (need > g_r.ui_region_size) {
+      GrowUiRing(context.device, need, spline_b, spline_n, twod_b, twod_n);
+    }
+  }
+  const uint32_t ui_cap = g_r.ui_region_size;
+  const uint32_t ui_region = uint32_t(frame_number % RendererState::kUiRegions) * ui_cap;
   uint32_t ui_offset = 0;
+  uint64_t ui_requested = 0;  // every pass's asked-for bytes, drawn or not
 
   // Splines retain world depth/MSAA and guest draw order. HDR keeps their
   // gamma-space blends in a separate layer until the scene is tone mapped.
@@ -10937,7 +11005,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     for (const SplineDraw& s : scene_spline) {
       const uint32_t bytes = uint32_t(s.verts.size());
-      if (bytes == 0 || ui_offset + bytes > RendererState::kUiRegionSize) {
+      ui_requested += bytes;
+      if (bytes == 0 || ui_offset + bytes > ui_cap) {
         continue;
       }
       std::memcpy(g_r.ui_ring_cpu + ui_region + ui_offset, s.verts.data(), bytes);
@@ -11961,7 +12030,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         if (bytes == 0 || d.stride != 28) {
           return;
         }
-        if (ui_offset + bytes > RendererState::kUiRegionSize) {
+        ui_requested += bytes;
+        if (ui_offset + bytes > ui_cap) {
           g_draws_2d_dropped.fetch_add(1, std::memory_order_relaxed);
           return;
         }
@@ -12233,6 +12303,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                nrhi::ResourceState::kGuestOutput);
   cmd->FlushBarriers();
   cmd->ProfileRegion(nrhi::ProfileStage::kTail);
+  // A frame that asked for more vertex space than its region (the published
+  // lists changed after the sizing above) grows the region for the next frame.
+  if (ui_requested > ui_cap) {
+    g_r.ui_region_want = std::max(g_r.ui_region_want, ui_requested);
+  }
 
   const uint64_t tail_ns =
       uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
