@@ -4772,12 +4772,22 @@ uint32_t ClassifySplineShader(uint8_t* base, uint32_t obj) {
   if (obj < 0x10000) {
     return 0;
   }
+  // Per-frame direct-mapped entries (as ClassifyBoundShader): world shader
+  // objects stream in and out, and an address cached for good could tag a
+  // recycled object as a neon spline.
+  struct SplineCacheSlot {
+    uint32_t obj = 0;
+    uint64_t frame = UINT64_MAX;
+    uint32_t kind = 0;
+  };
+  constexpr size_t kSplineCacheSize = 512;
   static std::mutex mu;
-  static std::unordered_map<uint32_t, uint32_t> cache;
+  static SplineCacheSlot s_cache[kSplineCacheSize];
+  const uint64_t cur_frame = g_guest_frame;
   std::lock_guard<std::mutex> lock(mu);
-  auto it = cache.find(obj);
-  if (it != cache.end()) {
-    return it->second;
+  SplineCacheSlot& slot = s_cache[(obj >> 4) & (kSplineCacheSize - 1)];
+  if (slot.obj == obj && slot.frame == cur_frame) {
+    return slot.kind;
   }
   char path[97] = {};
   uint32_t kind = 0;
@@ -4789,7 +4799,7 @@ uint32_t ClassifySplineShader(uint8_t* base, uint32_t obj) {
       kind = 2;
     }
   }
-  cache.emplace(obj, kind);
+  slot = {obj, cur_frame, kind};
   return kind;
 }
 
