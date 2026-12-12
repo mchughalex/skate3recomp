@@ -172,6 +172,10 @@ struct GuestTexture {
   // video's last frame; serving it flashed old content at every video
   // boundary; hold the quad black until fresh content commits).
   uint64_t last_change_frame = 0;
+  // Content in an app readback range (the crowd atlas and its coverage, rex/graphics/app_readback.h): the
+  // range's CPU copy count this decode was taken after. A new count re-decodes; the 8x8 probe grid cannot
+  // see those images change (its points can sit on the empty background between the characters).
+  uint32_t app_copy_count = 0;
 };
 
 // THE texture identity key: FNV-1a
@@ -865,6 +869,10 @@ struct RendererState {
   // SRCALPHA / INVSRCALPHA blend, depth test without depth write. A failure only hides the particles.
   nrhi::Pipeline* pso_particle = nullptr;
   bool particle_failed = false;
+  // Contest crowd impostors (crowd.hlsl, CaptureCrowdDraw), drawn before the particles: alpha-tested
+  // cutouts with depth write. A failure only hides the crowds.
+  nrhi::Pipeline* pso_crowd = nullptr;
+  bool crowd_failed = false;
   // HDR layer: gamma RGB plus accumulated darken coverage in alpha.
   nrhi::Pipeline* pso_spline_composite = nullptr;
   nrhi::Texture* spline_layer = nullptr;
