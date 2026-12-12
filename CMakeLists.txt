@@ -324,6 +324,7 @@ set(SKATE3_COMMON_SOURCES
     src/skate3_draw_distance.cpp
     src/skate3_fov.cpp
     src/skate3_freecam_input.cpp
+    src/skate3_input_queue.cpp
     src/skate3_instance_free_defer.cpp
     src/skate3_iso_installer.cpp
     src/native/skate3_native_diagnostics.cpp
