@@ -166,6 +166,11 @@ struct DrawItem {
   // 2 = ocean.reflection (the baked horizon reflection sheet, height-ramp
   // alpha). Exact branches gated on the frame's ocean rows.
   uint8_t water_ocean = 0;
+  // Still water (pools, fountains): 1 = water.default (water_defaultPS,
+  // opaque), 2 = water.alpha (wateralpha_defaultPS, alpha floor 0.5). The
+  // surface is the executable's 30-frame PCA normal animation; exact branch
+  // = family 37 (scene_water.hlsli ShadeStillWater).
+  uint8_t water_still = 0;
   uint32_t water_normal;
   // `normal2` channel: the ocean's second PCA normal component map (the
   // flowingwater families ignore it).

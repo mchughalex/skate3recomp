@@ -98,4 +98,7 @@ cbuffer S : register(b1) {
   // (rows 3-5) (cb[168..191]).
   float4 anim_t;
   float4 anim[6];
+  // Still-water PCA normal frame (cb[192..219]): mean, R0, R1, G0, G1,
+  // B0, B1 of the executable's 30 Hz table (see ShadeStillWater).
+  float4 pca[7];
 };

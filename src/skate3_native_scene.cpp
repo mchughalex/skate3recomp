@@ -2154,6 +2154,7 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.water = false;
   item.water_flowing = false;
   item.water_ocean = 0;
+  item.water_still = 0;
   item.water_normal = 0;
   item.water_normal2 = 0;
   item.water_env = 0;
@@ -2350,6 +2351,13 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               item.water_ocean = 1;
             } else if (std::memcmp(mat_name, "ocean.reflection", 17) == 0) {
               item.water_ocean = 2;
+            }
+            // water.default / water.alpha: still water (see
+            // DrawItem::water_still).
+            if (std::memcmp(mat_name, "water.default", 14) == 0) {
+              item.water_still = 1;
+            } else if (std::memcmp(mat_name, "water.alpha", 12) == 0) {
+              item.water_still = 2;
             }
             // Exact world-shading family (see DrawItem::env_family). The
             // attrib <-> pixel-shader-family mapping is 1:1; the shading

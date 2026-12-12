@@ -7948,6 +7948,52 @@ void AddGuestOcclSkipped(uint32_t n) {
 
 namespace {
 
+// The still-water PCA normal animation (water_defaultPS /
+// wateralpha_defaultPS): 30 frames at 30 Hz, each a mean (3 floats) and
+// two components per channel (24 floats), stored x255 in the executable's
+// .data (mean @0x830118D8, weights @0x83011A40; the water constructor
+// sub_827905B0 only stores pointers to them). Read once; nullptr when the
+// table does not validate (the legacy water shading then covers still
+// water). Rows per frame: mean, R0, R1, G0, G1, B0, B1.
+const float* StillWaterPcaFrames(uint8_t* base) {
+  static float frames[30][28];
+  static bool ok = false;
+  if (ok || base == nullptr) {
+    return ok ? &frames[0][0] : nullptr;
+  }
+  uint32_t mean[30 * 3];
+  uint32_t weights[30 * 24];
+  if (!GuestTryCopy(mean, base + 0x830118D8u, sizeof(mean)) ||
+      !GuestTryCopy(weights, base + 0x83011A40u, sizeof(weights))) {
+    return nullptr;
+  }
+  const auto f = [](uint32_t be) {
+    const uint32_t v = SwapU32(be);
+    float out;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+  };
+  for (int fr = 0; fr < 30; ++fr) {
+    for (int c = 0; c < 3; ++c) {
+      const float m = f(mean[fr * 3 + c]);
+      if (!(m > 120.0f && m < 255.0f)) {
+        return nullptr;
+      }
+      frames[fr][c] = m / 255.0f;
+    }
+    frames[fr][3] = 0.0f;
+    for (int k = 0; k < 24; ++k) {
+      const float w = f(weights[fr * 24 + k]);
+      if (!std::isfinite(w)) {
+        return nullptr;
+      }
+      frames[fr][4 + k] = w / 255.0f;
+    }
+  }
+  ok = true;
+  return &frames[0][0];
+}
+
 bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_data*/) {
   UpdatePortraitReadback();
   if (!SceneEnabled() ||
@@ -8421,6 +8467,14 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       cb[164] = float(t - std::floor(t / 3600.0) * 3600.0);
       cb[165] = 1.0f;
       std::memcpy(cb + 168, kAnimRows, sizeof(kAnimRows));
+      // Still-water PCA frame (pca, cb[192..219]): frame = floor(t x 30)
+      // mod 30, no interpolation (the game's update steps the table the
+      // same way).
+      static_assert(RendererState::kShadowCbSlice >= (192 + 28) * sizeof(float));
+      if (const float* pca = StillWaterPcaFrames(base)) {
+        const unsigned frame = unsigned(std::fmod(t * 30.0, 30.0));
+        std::memcpy(cb + 192, pca + std::min(frame, 29u) * 28, 28 * sizeof(float));
+      }
     }
     if (shadow_ready) {
       std::memcpy(cb + 0, sh + 0, 4 * sizeof(float));    // sh_x   = PS c0
@@ -9587,7 +9641,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // overlay.w == 3 tells the shader the masks are live.
     bool spec_bound = false;
     if (((item.env_family != 0 && !item.decal && item.env_family != 10) ||
-         item.water_flowing) &&
+         item.water_flowing || item.water_still != 0) &&
         item.spec_tex != 0) {
       const GuestTexture* spec = resolve_texture(item.spec_tex, 6);
       if (spec != &g_r.white) {
@@ -9749,8 +9803,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // through the overlay row.
     bool ocean_n2 = false;
     bool ocean_ov = false;
-    if (item.water_ocean == 1 && debug_mode == 0 && scene.shadow_valid &&
-        scene.ocean_valid) {
+    const bool still_pca = item.water_still != 0 && StillWaterPcaFrames(base) != nullptr;
+    if (debug_mode == 0 && scene.shadow_valid &&
+        ((item.water_ocean == 1 && scene.ocean_valid) || still_pca)) {
       if (item.water_normal2 != 0) {
         const GuestTexture* n2 = resolve_texture(item.water_normal2, 7);
         if (n2 != &g_r.white && n2->valid && n2->srv_mips != 0) {
@@ -9758,7 +9813,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           ocean_n2 = true;
         }
       }
-      if (item.macro_tex != 0) {
+      if (item.water_ocean == 1 && item.macro_tex != 0) {
         const GuestTexture* mo = resolve_texture(item.macro_tex, 6);
         if (mo != &g_r.white && mo->valid && mo->srv_mips != 0) {
           v2_spec2 = mo;
@@ -9820,7 +9875,22 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     const bool oceanrefl_exact = item.water && item.water_ocean == 2 &&
                                  debug_mode == 0 && scene.shadow_valid &&
                                  scene.oceanrefl_valid;
-    if (water_exact) {
+    // Exact still water (fam 37): both PCA component maps (t3 via the
+    // water_normal macro-slot bind, t8) and the executable's PCA table.
+    const bool still_exact = item.water && item.water_still != 0 && !item.water_flowing &&
+                             item.water_ocean == 0 && debug_mode == 0 &&
+                             scene.shadow_valid && macro_tex != &g_r.white && ocean_n2;
+    if (still_exact) {
+      // overlay.x = spec/reflection masks bound at t4, overlay.y = real
+      // environment cube at t6, overlay.z = the PCA scroll clock,
+      // overlay.w = the alpha floor m_params[3].w (water.alpha 0.5).
+      constants[39] = -37.0f;
+      constants[44] = spec_bound ? 1.0f : 0.0f;
+      constants[45] = cube_tex != &g_r.white_cube ? 1.0f : 0.0f;
+      constants[46] = water_time;
+      constants[47] = item.water_still == 2 ? 0.5f : 0.0f;
+      g_water_drawn.fetch_add(1, std::memory_order_relaxed);
+    } else if (water_exact) {
       // overlay.x = spec/reflection masks bound at t4, overlay.y = real
       // environment cube at t6, overlay.z = ripple resolved (gate above).
       constants[39] = -30.0f;
@@ -9879,7 +9949,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     // mat_tint row (color), unused by these items otherwise
     // (root-signature DWORD budget).
     constants[48] = item.water ? 2.0f : (item.transparent ? 1.0f : 0.0f);
-    if (water_exact || ocean_exact || oceanrefl_exact) {
+    if (water_exact || ocean_exact || oceanrefl_exact || still_exact) {
       // misc.y = cube LOD bias (same 640p-gradient rationale as fams 5/6);
       // fog comes from the shared b1 rows; misc.zw stay free. misc.x keeps
       // the water marker for the SSR G-buffer restage.

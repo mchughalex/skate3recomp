@@ -362,6 +362,9 @@ float4 ShadePixel(VSOut i) {
     if (fam > 31.5 && fam < 32.5) {
       return ShadeOceanReflection(i, dlin, fog_a, fog_rgb, expo);
     }
+    if (fam > 36.5 && fam < 37.5) {
+      return ShadeStillWater(i, fog_a, fog_rgb, expo);
+    }
     if (fam > 8.5 && fam < 12.5) {
       // tree/treeanimate: D^2 * max(lm^2, floor) * scale [* tint mult];
       // proxyworld/incandescent: D^2 * scale. No shadow receive, no kd, no
