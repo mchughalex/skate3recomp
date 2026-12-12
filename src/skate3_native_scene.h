@@ -142,6 +142,27 @@ struct DrawItem {
   // the placement clear).
   bool decal_tileable;
   uint32_t decal_art;  // `decal` channel texture (0 = none)
+  // cacstamp_skin (CAC player skin) stamp layers: the "decal" channel
+  // (decal_art: the composed tattoo texture at the second texcoord) and
+  // "decal2" (a second overlay at the first texcoord, blended by its alpha
+  // x i_params.z, captured into char_rows[2].x). On cac_cloth garments
+  // "decal2" is the dirt texture (level i_params.y in char_rows[2].y).
+  uint32_t decal2_art = 0;
+  // cacstamp_skin_defaultVS maps the second texcoord through two VS rows
+  // after the bone array (main pass c190/c191): tattoo uv = (dot((u,v,1),
+  // row0.xyz), dot((u,v,1), row1.xyz)). Captured with the palette.
+  float stamp_uv[6] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+  bool stamp_uv_valid = false;
+  // The texture fetch words the game actually bound at this skin's main
+  // draw for tf6 (tattoo, words 0-5) and tf7 (overlay, words 6-11), read
+  // from the device fetch shadow when the cacstamp rows validate. Zero =
+  // not captured (the channel textures serve). Their clamp fields also
+  // give the sampler address mode.
+  uint32_t stamp_fetch[12] = {};
+  // CAC stamp / dirt piece, from the material name (exact, after the _ropa
+  // strip): 1 = "character.skin" (stamps), 2 = "character.cloth" /
+  // "character.leather" (dirt). 0 = anything else.
+  uint8_t cac_part = 0;
   // AttribulatorMaterialName starts "environment.transparent": mist/cloud
   // sheets, glass, fences, vines. Alpha-BLENDED in a sub-pass after all
   // opaque items (back-to-front, depth test on, z-write off); the opaque

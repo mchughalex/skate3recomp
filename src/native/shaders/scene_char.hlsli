@@ -211,6 +211,39 @@ float4 ShadeCharacter(VSOut i, float4 albedo) {
     if (ch_tintA.w > 0.0) {
       dlin *= ch_tintA.rgb;
     }
+    // CAC skin stamps (cacstamp_skin_defaultPS; misc.z flags staged only on
+    // that layout) and clothing dirt (cac_cloth_defaultPS, flag 2 only): the
+    // composed tattoo texture at the second texcoord multiplies by
+    // lerp(1, rgb, a); the second overlay / dirt (first texcoord) blends
+    // over by its alpha x i_params (misc.w). Stamp colors are used as
+    // fetched (the ucode does not square them).
+    if (misc.z > 0.5) {
+      uint sf = (uint)(misc.z + 0.5);
+      if ((sf & 1u) != 0u) {
+        // Tattoo uv = the VS rows (c190/c191) applied to (uv1, 1): row 0 in
+        // mat_tint.xyz, row 1 in (overlay.xy, mat_tint.w).
+        float3 u1 = float3(i.uv2, 1.0);
+        float2 tuv = float2(dot(u1, mat_tint.xyz),
+                            dot(u1, float3(overlay.xy, mat_tint.w)));
+        // Address mode (flags 4 edge / 16 border, else wrap) from the
+        // draw's fetch constant. Border = transparent outside [0,1], the
+        // multiply's neutral.
+        float4 tat = (sf & 20u) != 0u ? detail_map.Sample(smp_clamp, tuv)
+                                      : detail_map.Sample(smp, tuv);
+        if ((sf & 16u) != 0u && any(saturate(tuv) != tuv)) {
+          tat.a = 0.0;
+        }
+        dlin *= lerp(float3(1.0, 1.0, 1.0), tat.rgb, tat.a);
+      }
+      if ((sf & 2u) != 0u) {
+        float4 ov2 = (sf & 40u) != 0u ? spec2_map.Sample(smp_clamp, i.uv)
+                                      : spec2_map.Sample(smp, i.uv);
+        if ((sf & 32u) != 0u && any(saturate(i.uv) != i.uv)) {
+          ov2.a = 0.0;
+        }
+        dlin = lerp(dlin, ov2.rgb, ov2.a * misc.w);
+      }
+    }
     float3 irr = saturate(
         ch_sh[0].rgb + vn.x * ch_sh[1].rgb + vn.y * ch_sh[2].rgb +
         vn.z * ch_sh[3].rgb + (vn.x * vn.z) * ch_sh[4].rgb +
