@@ -144,6 +144,20 @@ VSOut vs_main(float3 p : POSITION, float2 uv : TEXCOORD0, float2 uv2 : TEXCOORD1
     ht = mul(ht, (float3x3)world);
     hb = mul(hb, (float3x3)world);
   }
+  // vertexanimate.fx (flags, fam 15) / treeanimate.fx (trees, fam 10)
+  // vertex wave, verbatim: TEXCOORD1.zw (carried in uv3) weights a per-axis
+  // sine of the animation clock by the material's m_params rows (anim;
+  // anim_t.y = enable). treeanimate_defaultVS offsets the phase by
+  // uvscale * m_params[2].xyz, vertexanimate_defaultVS by m_params[2].xyz.
+  if (anim_t.y > 0.0 && tint.g == 0.0 &&
+      (abs(cam_pos.w + 15.0) < 0.5 || abs(cam_pos.w + 10.0) < 0.5)) {
+    int r = cam_pos.w < -12.5 ? 0 : 3;
+    float3 uvscale = float3(uv3.x, uv3.y, uv3.x + uv3.y) - float3(0.5, 0.5, 1.0);
+    float3 wave_time = anim_t.xxx - uvscale;
+    float3 amplitude = uvscale * float3(anim[r].w, anim[r + 1].w, anim[r + 2].w);
+    float3 phase = r == 3 ? uvscale * anim[r + 2].xyz : anim[r + 2].xyz;
+    mp.xyz += sin(wave_time * anim[r + 1].xyz + phase) * amplitude;
+  }
   o.pos = mul(mp, mvp);
   o.rpos = mul(mp, world).xyz - cam_pos.xyz;
   o.uv = uv;
@@ -310,7 +324,7 @@ float4 ShadePixel(VSOut i) {
   // colors linearize IN-SHADER as x^2 (the fetch signs are unsigned on every
   // world texture). Families: 1 baseenvironment, 2 defaultenvironment,
   // 3/4 decalenvironment(_tileable), 5/6 reflective(_simple), 7 alphatest,
-  // 8 environmentdiffuse, 9/10 tree(animate), 11 proxyworld,
+  // 8 environmentdiffuse, 9/10 tree(animate), 11 proxyworld, 15 animated.flag,
   // 12 incandescent. v1 runs with NEUTRAL normal/detail maps (kd is the
   // exact flat-map constant 0.39 * 2.39562); spec/reflection masks bind at
   // t4 (overlay.w == 3) on families without decal art.
@@ -374,6 +388,13 @@ float4 ShadePixel(VSOut i) {
       // (ucode-exact: scrollincandescent_defaultPS).
       float3 sd = diffuse.Sample(smp, i.uv + misc.xy).rgb;
       lin = sd * sd * misc.z;
+    } else if (fam > 14.5 && fam < 15.5) {
+      // vertexanimate_defaultPS (flags): lightmap^2 x diffuse x
+      // g_ViewDotLight.x (the tree lightmap-scale row), no floor, no
+      // material multiplier; alpha from the diffuse.
+      float3 lmg = lightmap.SampleLevel(smp_clamp, i.uv2, 0.0).rgb;
+      lin = dlin * (lmg * lmg) * sh_env.y;
+      out_a = albedo.a;
     } else {
       // Environment families: macro overlay (0.5-neutral, fades under decal
       // art), linear decal composite, lightmap squared and min-clamped
