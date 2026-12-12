@@ -44,6 +44,7 @@
 #include "native/skate3_native_guest_read.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
+#include "native/skate3_native_retention.h"
 // Offline-compiled SPIR-V for the native shaders (compiled from the HLSL
 // sources with DXC): the Vulkan RHI backend consumes these blobs; the D3D12
 // backend runtime-compiles the embedded HLSL as before.
@@ -1005,6 +1006,14 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_retain_offscreen, true, "Skate 3"
                     "the guest frustum were visibly torn down right at the screen "
                     "edges during pans/traversal. Items the guest frustum can see "
                     "but stopped submitting (LOD switch, despawn) drop immediately.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_retain_retimed, true, "Skate 3",
+                    "Keep a static item the game stopped drawing inside its own view (its occlusion volumes "
+                    "and screen-size test run from its newer camera) until the smoothed camera, which trails "
+                    "the game's by ~42 ms, reaches the frame that dropped it. Items that moved (the same mesh "
+                    "re-submitted nearby) or were replaced (a new mesh over the same spot: LOD switch) still "
+                    "drop at once, and a moving item's old copy is no longer kept at the screen edge. "
+                    "OFF = drop at once.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_tex_revalidate, true, "Skate 3",
                     "Re-fingerprint cached texture payloads every 16 frames and "
@@ -6266,6 +6275,38 @@ void QuatSlerp(const float a[4], const float b_in[4], float t, float out[4]) {
   for (int i = 0; i < 4; ++i) out[i] *= inv;
 }
 
+// Camera world position from a guest view matrix (row-vector convention:
+// rows 0..2 the rotation, row 3 the translation t): the point the view maps to
+// the origin, c = -t * R^-1. The exact inverse, not -t * R^T: the game's
+// camera shake (sub_828F2410) builds its rotation from a quaternion whose w is
+// sqrt(1 - |v|) instead of sqrt(1 - |v|^2), so a shaken camera's rotation is a
+// few tenths of a percent off orthonormal. The game draws with that view as it
+// is (camera exactly at the authored eye); -t * R^T puts it off by that error
+// times the distance from the world origin (metres in intros and cutscenes far
+// from the origin), and lighting, fog, sorting and the camera smoothing then
+// use the wrong position. Costs a 3x3 determinant (~30 flops) per call. A
+// singular rotation keeps the transpose.
+void CameraPosFromView(const float v[16], float c[3]) {
+  const double m00 = v[0], m01 = v[1], m02 = v[2], m10 = v[4], m11 = v[5],
+               m12 = v[6], m20 = v[8], m21 = v[9], m22 = v[10];
+  const double c00 = m11 * m22 - m12 * m21, c01 = m12 * m20 - m10 * m22,
+               c02 = m10 * m21 - m11 * m20;
+  const double det = m00 * c00 + m01 * c01 + m02 * c02;
+  if (!(std::fabs(det) > 1e-9)) {
+    for (int j = 0; j < 3; ++j) {
+      c[j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+    }
+    return;
+  }
+  const double inv[3][3] = {
+      {c00 / det, (m02 * m21 - m01 * m22) / det, (m01 * m12 - m02 * m11) / det},
+      {c01 / det, (m00 * m22 - m02 * m20) / det, (m02 * m10 - m00 * m12) / det},
+      {c02 / det, (m01 * m20 - m00 * m21) / det, (m00 * m11 - m01 * m10) / det}};
+  for (int k = 0; k < 3; ++k) {
+    c[k] = float(-(v[12] * inv[0][k] + v[13] * inv[1][k] + v[14] * inv[2][k]));
+  }
+}
+
 struct CamPose {
   double t = 0.0;
   float q[4] = {0, 0, 0, 1};  // view rotation (rows 0..2)
@@ -6298,15 +6339,25 @@ CamPose g_smooth_pose;
 // guest frame). Recently seen statics stay retained here and are re-appended
 // while the RAW guest frustum can NOT see them (i.e. the cull was
 // view-driven). An item the guest frustum CAN see but did not submit was
-// really removed (LOD switch, despawn, streaming) and drops immediately;
-// retaining those would z-fight the replacement LOD. Statics only: dynamic
-// poses go stale the moment they stop being captured. Guest render thread
-// only (BuildFrameScene); flips request a clear via the atomic.
+// either replaced (a LOD switch: a new mesh over the same spot; moved: the
+// same mesh re-submitted nearby under a new key) and drops immediately, or
+// the game's own culler hid it from its newer camera (its occlusion volumes
+// and screen-size test): it stays until the rendered pose reaches the camera
+// time of the first frame without it (the edge flash on fast turns;
+// skate3_native_render_scene_retain_retimed). Statics only: dynamic poses go
+// stale the moment they stop being captured. Guest render thread only
+// (BuildFrameScene); flips request a clear via the atomic.
 struct RetainedItem {
   DrawItem item;
   uint64_t last_seen = 0;  // g_guest_frame of the last live submission
+  double gone_tick = 0.0;  // camera time of the first frame without it (0 = submitted this frame)
 };
 std::unordered_map<uint64_t, RetainedItem> g_retained_items;
+// Policy (moved / replaced / hidden-in-view / time-to-live): native/skate3_native_retention.h,
+// tested by tools/test_native_retention.py.
+RetainShape RetainShapeOf(const DrawItem& it) {
+  return RetainShape::FromBounds(it.mesh, it.bbox_min, it.bbox_max, it.world);
+}
 // Dynamic sibling for traffic VEHICLES (char families 6/7): a vehicle
 // passing CLOSE leaves the guest frustum while the trailing rendered pose
 // still shows it; its captures stop and it tore down in view (and the
@@ -6412,6 +6463,64 @@ std::mutex g_cam_samples_mutex;
 std::vector<RawCamSample> g_cam_samples;  // pending; drained by SmoothCamera
 std::atomic<bool> g_cam_sampler_started{false};
 std::atomic<uint64_t> g_cam_sampler_pushes{0};  // telemetry
+// Host time of the last main-camera sample taken in SetViewMatrix (see
+// OnMainCameraSet); the polling sampler only fills in while none arrives.
+std::atomic<double> g_cam_source_t{0.0};
+
+// One sample from the ViewCamera's stored view (+0x20) and projection (+0x60),
+// if it passes the sanity gate: perspective proj + a plausible rotation row
+// (stale viewcam addresses after a map change read garbage until
+// re-published).
+bool ToCamSample(const uint32_t raw[32], double t, RawCamSample& s) {
+  s.t = t;
+  for (int i = 0; i < 16; ++i) {
+    s.view[i] = std::bit_cast<float>(__builtin_bswap32(raw[i]));
+    s.proj[i] = std::bit_cast<float>(__builtin_bswap32(raw[16 + i]));
+  }
+  const float r0n = s.view[0] * s.view[0] + s.view[1] * s.view[1] +
+                    s.view[2] * s.view[2];
+  return s.proj[2 * 4 + 3] == 1.0f && r0n >= 0.9f && r0n <= 1.1f;
+}
+
+void PushCamSample(const RawCamSample& s) {
+  // Camera-signal recorder: every pose the smoother receives, with its
+  // host timestamp (kind 0).
+  if (s.t < g_camsig_deadline.load(std::memory_order_relaxed)) {
+    CamSigPush(s.t, 0.0, YawFromViewRows(s.view), 0);
+  }
+  // Every update arrives (unchanged ones too, keeping the ring fresh while the
+  // camera stands still); when nothing drains them (loading), keep the newest.
+  std::lock_guard<std::mutex> lock(g_cam_samples_mutex);
+  if (g_cam_samples.size() >= 256) {
+    g_cam_samples.erase(g_cam_samples.begin(), g_cam_samples.begin() + 128);
+  }
+  g_cam_samples.push_back(s);
+  g_cam_sampler_pushes.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Called by the ViewCamera::SetViewMatrix override (bottom of this file)
+// right after the game stored the main camera, on the game's own thread: the
+// camera exactly as and when the game set it. The polling sampler could read
+// that memory partway through an update (a thread paused mid-write under load:
+// the new rotation with the old translation, metres off at the distances of
+// the maps from the origin; see SmoothCamera) and stamped what it saw up to
+// its polling interval late.
+void OnMainCameraSet(uint8_t* base, uint32_t cam) {
+  if (g_synpan_active.load(std::memory_order_relaxed) == 3) {
+    return;  // synthetic pan: the sampler feeds generated poses
+  }
+  uint32_t raw[32];
+  if (!GuestTryCopy(raw, base + cam + 0x20, sizeof(raw))) {
+    return;
+  }
+  RawCamSample s;
+  if (!ToCamSample(raw, std::chrono::duration<double>(PerfClock::now().time_since_epoch()).count(),
+                   s)) {
+    return;
+  }
+  g_cam_source_t.store(s.t, std::memory_order_relaxed);
+  PushCamSample(s);
+}
 
 void CamSamplerLoop() {
   float last_view[16] = {};
@@ -6465,6 +6574,13 @@ void CamSamplerLoop() {
     if (vc == 0 || base == nullptr) {
       continue;
     }
+    // SetViewMatrix delivers the main camera itself; poll only while it does not.
+    const double now = std::chrono::duration<double>(
+                           PerfClock::now().time_since_epoch())
+                           .count();
+    if (now - g_cam_source_t.load(std::memory_order_relaxed) < 0.1) {
+      continue;
+    }
     // view at +0x20, proj at +0x60: one 128-byte guarded copy covers both.
     uint32_t raw_a[32], raw_b[32];
     if (!GuestTryCopy(raw_a, base + vc + 0x20, sizeof(raw_a)) ||
@@ -6472,36 +6588,15 @@ void CamSamplerLoop() {
         std::memcmp(raw_a, raw_b, sizeof(raw_a)) != 0) {
       continue;  // unreadable or torn mid-write: try again next tick
     }
-    const double now = std::chrono::duration<double>(
-                           PerfClock::now().time_since_epoch())
-                           .count();
     RawCamSample s;
-    s.t = now;
-    for (int i = 0; i < 16; ++i) {
-      s.view[i] = std::bit_cast<float>(__builtin_bswap32(raw_a[i]));
-      s.proj[i] = std::bit_cast<float>(__builtin_bswap32(raw_a[16 + i]));
-    }
-    // Sanity: perspective proj + a plausible rotation row (stale viewcam
-    // addresses after a map change read garbage until re-published).
-    const float r0n = s.view[0] * s.view[0] + s.view[1] * s.view[1] +
-                      s.view[2] * s.view[2];
-    if (s.proj[2 * 4 + 3] != 1.0f || r0n < 0.9f || r0n > 1.1f) {
+    if (!ToCamSample(raw_a, now, s)) {
       continue;
     }
     if (std::memcmp(last_view, s.view, sizeof(last_view)) == 0) {
       continue;  // pose unchanged
     }
     std::memcpy(last_view, s.view, sizeof(last_view));
-    // Camera-signal recorder: every DISTINCT pose the guest produced, with
-    // the sampler's precise host timestamp (kind 0).
-    if (now < g_camsig_deadline.load(std::memory_order_relaxed)) {
-      CamSigPush(now, 0.0, YawFromViewRows(s.view), 0);
-    }
-    std::lock_guard<std::mutex> lock(g_cam_samples_mutex);
-    if (g_cam_samples.size() < 256) {
-      g_cam_samples.push_back(s);
-      g_cam_sampler_pushes.fetch_add(1, std::memory_order_relaxed);
-    }
+    PushCamSample(s);
   }
 }
 
@@ -6602,10 +6697,10 @@ bool UpdateFreecam(FrameScene& scene, const float cam_view[16], double now) {
     const float f0[3] = {cam_view[2], cam_view[6], cam_view[10]};
     fc.yaw = std::atan2(double(f0[0]), double(f0[2]));
     fc.pitch = std::asin(std::clamp(double(f0[1]), -1.0, 1.0));
+    float pos0[3];
+    CameraPosFromView(cam_view, pos0);
     for (int j = 0; j < 3; ++j) {
-      fc.pos[j] = -(cam_view[12] * cam_view[j * 4 + 0] +
-                    cam_view[13] * cam_view[j * 4 + 1] +
-                    cam_view[14] * cam_view[j * 4 + 2]);
+      fc.pos[j] = pos0[j];
     }
     // Right candidate cross(world_up, forward) = (f.z, 0, -f.x): its sign
     // against the live right column fixes the basis handedness.
@@ -6833,53 +6928,257 @@ bool LoadingOrFrontendActive() {
 // (newest - 2 periods). The bracketing ring samples are slerped at the
 // playback time; sample-time noise is absorbed by the slew instead of
 // feeding straight into the pose velocity.
-// Most recent camera sim-tick time (guest render thread only): entities that
-// changed pose this frame changed on the same sim tick; timestamping their
-// pose rings with it instead of the frame time avoids the same aliasing.
+// Sample time of THIS frame's camera (guest render thread only): entities
+// that changed pose this frame changed on the same sim tick; timestamping
+// their pose rings with it instead of the frame time avoids the same
+// aliasing. See the frame camera in SmoothCamera.
 double g_latest_cam_tick = 0.0;
+// This frame's camera smoothing events (CameraEvent bits), for the log and
+// tools/test_native_camera_smoothing.py.
+enum CameraEvent : uint32_t {
+  kCameraRingGap = 8,     // ring restarted: first sample or a gap over 100 ms
+  kCameraRingJump = 16,   // ring restarted: camera moved over 5 m
+  kCameraRingTurn = 32,   // ring restarted: hard cut in rotation
+  kCameraOutlier = 512,   // a camera sample off the route of its neighbours was dropped
+};
+uint32_t g_smooth_events = 0;
 
+// `view` is this frame's camera as the build read it from guest memory at
+// host time `view_t`.
 bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp[16],
-                  const float raw_cam[3], double now, float vp_out[16],
+                  const float raw_cam[3], double view_t, double now, float vp_out[16],
                   float cam_out[3]) {
+  g_smooth_events = 0;
   constexpr int kRing = 64;  // ~1 kHz sampler: cover well past the lag window
   static CamPose s_ring[kRing];
+  static float s_ring_view[kRing][16];  // the raw view each ring pose came from
   static int s_count = 0;  // -1 = convention drift, never smooth this run
   static int s_newest = 0;
-  static float s_last_view[16] = {};
   static double s_period = 1.0 / 200.0;  // EMA of the guest camera tick
   static double s_play = 0.0;            // playback clock (guest-pose time axis)
   static double s_last_now = 0.0;
   static bool s_play_valid = false;
+  // Frame cameras the build added ahead of the sampler (see below), so the
+  // sampler's late copy of the same view can't re-time them.
+  constexpr int kBuilt = 4;
+  static float s_built_view[kBuilt][16];
+  static double s_built_t[kBuilt] = {};
+  static int s_built_next = 0;
 
-  const auto push_pose = [&](const CamPose& p) {
+  // Camera states the game never renders: the sampler can read the
+  // ViewCamera partway through a sim camera update (log233 captures, New San
+  // Van under load: one sample metres off, position only, for ~10 ms). The
+  // boxcar below spread it into a 0.4-0.8 m camera bump for exactly its 50 ms
+  // window, seen as the world or the close-up skater "glitching". The
+  // double-read guard in CamSamplerLoop only rejects a write in progress
+  // during the copy. A real camera sample lies on the camera's route, so a
+  // new sample off the line of the two before it is marked suspect: playback
+  // does not use it, and the next sample decides, dropping it when it lies
+  // off the route between its neighbours (or it stands after kConfirmS: the
+  // camera stopped after a turn). Only a suspect sample is ever judged; a
+  // stray arriving after a good sample must not get the good one dropped. A
+  // jump/turn that would restart the ring waits for one more sample (at most
+  // kCutHoldS) to tell a real cut from a stray state. The tests are spatial,
+  // never against sample TIMES: a late sim runs its updates in bursts (the
+  // Dam, log233 run 2), so real samples arrive 1 ms apart a whole tick further
+  // along the route; a time-based check dropped those and jerked the camera.
+  constexpr float kOffPathM = 0.1f;   // a route's curvature between neighbours: < 4 cm
+  constexpr float kOffPathQ = 0.0175f;  // 4D quaternion distance: ~2 degrees
+  // Both grow by this share of the distance the samples span, so a speed
+  // glitch's metres-long steps keep their curves (sagitta grows with length).
+  constexpr float kOffPathShare = 0.05f;
+  // A step past the 5 m cut limit that continues along the camera's route is
+  // motion (speed glitches move several metres per game update), up to this
+  // and up to kMaxStepGrowth times the step before it plus a metre (a catch-up
+  // burst carries two or three updates; a teleport is hundreds of steps).
+  constexpr float kMaxStepM = 50.0f;
+  constexpr float kMaxStepGrowth = 4.0f;
+  // A turn past 30 degrees in one update is a cut (the game snaps; log233 run
+  // 3 respawns snapped 34 degrees and were swooped through over 50 ms). Fast
+  // pans turn ~6 degrees per update. Quaternion dot: cos(15 degrees).
+  constexpr float kCutTurnDot = 0.9659f;
+  // Long enough for a sim update two ticks late at 60 Hz (the stray's own
+  // follow-up sample is that late), short of the 100 ms staleness cut-off.
+  constexpr double kCutHoldS = 0.06;
+  constexpr double kConfirmS = 0.06;
+  // Distance of x from the segment a-b (or the whole line through them).
+  const auto off_line = [](const float* a, const float* b, const float* x, int n, bool segment) {
+    double ab2 = 0.0, along = 0.0;
+    for (int k = 0; k < n; ++k) {
+      ab2 += double(b[k] - a[k]) * (b[k] - a[k]);
+      along += double(x[k] - a[k]) * (b[k] - a[k]);
+    }
+    double w = ab2 > 1e-12 ? along / ab2 : 0.0;
+    if (segment) w = std::clamp(w, 0.0, 1.0);
+    double d2 = 0.0;
+    for (int k = 0; k < n; ++k) {
+      const double e = x[k] - (a[k] + (b[k] - a[k]) * w);
+      d2 += e * e;
+    }
+    return std::sqrt(d2);
+  };
+  // How far `mid` is off the route from a to b: metres and quaternion distance.
+  const auto off_route = [&](const CamPose& a, const CamPose& mid, const CamPose& b, bool segment,
+                             float* metres, float* turn) {
+    float qa[4], qb[4];
+    const float sa = a.q[0] * mid.q[0] + a.q[1] * mid.q[1] + a.q[2] * mid.q[2] + a.q[3] * mid.q[3];
+    const float sb = b.q[0] * mid.q[0] + b.q[1] * mid.q[1] + b.q[2] * mid.q[2] + b.q[3] * mid.q[3];
+    for (int k = 0; k < 4; ++k) {
+      qa[k] = sa < 0.0f ? -a.q[k] : a.q[k];
+      qb[k] = sb < 0.0f ? -b.q[k] : b.q[k];
+    }
+    *metres = float(off_line(a.c, b.c, mid.c, 3, segment));
+    *turn = float(off_line(qa, qb, mid.q, 4, segment));
+    const auto dist = [](const float* u, const float* v, int n) {
+      double d2 = 0.0;
+      for (int k = 0; k < n; ++k) d2 += double(u[k] - v[k]) * (u[k] - v[k]);
+      return float(std::sqrt(d2));
+    };
+    const float span = dist(a.c, b.c, 3) + dist(mid.c, b.c, 3);
+    const float qspan = dist(qa, qb, 4) + dist(mid.q, qb, 4);
+    return *metres > kOffPathM + kOffPathShare * span ||
+           *turn > kOffPathQ + kOffPathShare * qspan;
+  };
+  static bool s_newest_suspect = false;
+  static bool s_cut_pending = false;
+  static CamPose s_cut;
+  static float s_cut_view[16];
+  static uint64_t s_off_path = 0;
+  // Why moving from a to b would restart the ring (0: it would not). `before`
+  // (the sample ahead of a, if any) gives the route for the speed rule.
+  const auto cut_reason = [&](const CamPose* before, const CamPose& a,
+                              const CamPose& b) -> uint32_t {
+    const float dot = std::fabs(a.q[0] * b.q[0] + a.q[1] * b.q[1] + a.q[2] * b.q[2] +
+                                a.q[3] * b.q[3]);
+    const float dx = b.c[0] - a.c[0], dy = b.c[1] - a.c[1], dz = b.c[2] - a.c[2];
+    const float dist2 = dx * dx + dy * dy + dz * dz;
+    if (dist2 > 25.0f) {
+      // No route yet (just restarted): this step defines it, up to kMaxStepM.
+      bool along_route = before == nullptr && dist2 <= kMaxStepM * kMaxStepM;
+      if (before != nullptr) {
+        const float px = a.c[0] - before->c[0], py = a.c[1] - before->c[1],
+                    pz = a.c[2] - before->c[2];
+        const float last = std::sqrt(px * px + py * py + pz * pz);
+        const float step = std::sqrt(dist2);
+        if (step <= kMaxStepM && step <= kMaxStepGrowth * last + 1.0f &&
+            dx * px + dy * py + dz * pz > 0.0f) {
+          float metres = 0.0f, turn = 0.0f;
+          along_route = !off_route(*before, b, a, false, &metres, &turn);
+        }
+      }
+      if (!along_route) return kCameraRingJump;
+    }
+    return dot < kCutTurnDot ? kCameraRingTurn : 0u;
+  };
+  // The route: the last step on which the camera actually moved (position or
+  // rotation). A frame camera can repeat a sample's position, which left the
+  // bare previous sample no direction. After a restart the first step defines
+  // the route instead of being judged by it: at speed glitch speeds every
+  // step after a cut would otherwise read as another cut.
+  static float s_route_step[3] = {};
+  static float s_route_qstep[4] = {};
+  static bool s_route_known = false;
+  static CamPose s_route_before;
+  const auto route_before = [&]() -> const CamPose* {
+    if (s_count < 1 || !s_route_known) return nullptr;
+    s_route_before = s_ring[s_newest];
+    for (int k = 0; k < 3; ++k) s_route_before.c[k] -= s_route_step[k];
+    for (int k = 0; k < 4; ++k) s_route_before.q[k] -= s_route_qstep[k];
+    return &s_route_before;
+  };
+  const auto snap = [&](const CamPose& p, const float raw_view[16], uint32_t reason) {
+    // First sample / stale history / teleport / hard cut: restart the ring.
+    g_smooth_events |= reason;
+    s_ring[0] = p;
+    s_newest = 0;
+    s_count = 1;
+    s_newest_suspect = false;
+    s_route_known = false;
+    s_play_valid = false;
+    std::memcpy(s_ring_view[0], raw_view, sizeof(s_ring_view[0]));
+  };
+  const auto commit_cut = [&]() {
+    s_cut_pending = false;
+    snap(s_cut, s_cut_view, cut_reason(route_before(), s_ring[s_newest], s_cut));
+  };
+  const auto push_pose = [&](const CamPose& p, const float raw_view[16]) {
     if (s_count < 0) {
       return;
     }
-    const CamPose& latest = s_ring[s_newest];
-    const float dot = std::fabs(p.q[0] * latest.q[0] + p.q[1] * latest.q[1] +
-                                p.q[2] * latest.q[2] + p.q[3] * latest.q[3]);
-    const float dx = p.c[0] - latest.c[0], dy = p.c[1] - latest.c[1],
-                dz = p.c[2] - latest.c[2];
-    const float dist2 = dx * dx + dy * dy + dz * dz;
-    if (s_count == 0 || p.t - latest.t > 0.1 || dist2 > 25.0f || dot < 0.9f) {
-      // First sample / stale history / teleport / hard cut: snap.
-      s_ring[0] = p;
-      s_newest = 0;
-      s_count = 1;
-      s_play_valid = false;
-    } else {
-      const double dt = p.t - latest.t;
-      if (dt <= 0.0) {
-        return;  // out-of-order/duplicate
+    if (s_cut_pending) {
+      // Back near the ring's path: the cut sample was a stray state.
+      if (p.t - s_ring[s_newest].t <= 0.1 &&
+          cut_reason(route_before(), s_ring[s_newest], p) == 0) {
+        s_cut_pending = false;
+        g_smooth_events |= kCameraOutlier;
+      } else {
+        commit_cut();
       }
-      if (dt > 0.0005 && dt < 0.05) {
-        s_period = s_period * 0.9 + dt * 0.1;
-      }
-      s_newest = (s_newest + 1) % kRing;
-      s_ring[s_newest] = p;
-      s_count = std::min(s_count + 1, kRing);
     }
-    g_latest_cam_tick = p.t;
+    if (s_count == 0 || p.t - s_ring[s_newest].t > 0.1) {
+      snap(p, raw_view, kCameraRingGap);
+      return;
+    }
+    if (cut_reason(route_before(), s_ring[s_newest], p) != 0) {
+      s_cut_pending = true;
+      s_cut = p;
+      std::memcpy(s_cut_view, raw_view, sizeof(s_cut_view));
+      return;
+    }
+    const double dt = p.t - s_ring[s_newest].t;
+    if (dt <= 0.0) {
+      return;  // out-of-order/duplicate
+    }
+    float metres = 0.0f, turn = 0.0f;
+    if (s_newest_suspect && s_count >= 2) {
+      const int prev = (s_newest + kRing - 1) % kRing;
+      const CamPose& a = s_ring[prev];
+      const CamPose& mid = s_ring[s_newest];
+      if (p.t - a.t <= 0.1 && off_route(a, mid, p, true, &metres, &turn)) {
+        const uint64_t n = s_off_path++;
+        if (n < 16 || (n & 255u) == 0) {
+          REXLOG_INFO("native-scene: dropped an off-path camera sample ({:.2f} m, {:.2f} deg) (n={})",
+                      metres, 4.0 * std::asin(std::min(turn * 0.5f, 1.0f)) * 57.29578, n + 1);
+        }
+        s_newest = prev;
+        --s_count;
+        g_smooth_events |= kCameraOutlier;
+      }
+    }
+    // The new sample's own standing: off the line of the two kept before it?
+    const CamPose* route = route_before();
+    const bool suspect = route != nullptr && off_route(*route, p, s_ring[s_newest], false, &metres, &turn);
+    // A suspect sample may be a stray: keep it out of the tick estimate. After a
+    // dropped stray the step is the real gap between real samples, as without it.
+    const double step = p.t - s_ring[s_newest].t;
+    if (!suspect && step > 0.0005 && step < 0.05) {
+      s_period = s_period * 0.9 + step * 0.1;
+    }
+    if (!suspect) {
+      const CamPose& from = s_ring[s_newest];
+      const float sign = p.q[0] * from.q[0] + p.q[1] * from.q[1] + p.q[2] * from.q[2] +
+                         p.q[3] * from.q[3] < 0.0f ? -1.0f : 1.0f;
+      float moved = 0.0f, step[3], qstep[4];
+      for (int k = 0; k < 3; ++k) moved += std::fabs(step[k] = p.c[k] - from.c[k]);
+      for (int k = 0; k < 4; ++k) moved += std::fabs(qstep[k] = sign * p.q[k] - from.q[k]);
+      if (moved > 1e-5f) {
+        std::memcpy(s_route_step, step, sizeof(step));
+        std::memcpy(s_route_qstep, qstep, sizeof(qstep));
+        s_route_known = true;
+      }
+    }
+    s_newest = (s_newest + 1) % kRing;
+    s_ring[s_newest] = p;
+    s_count = std::min(s_count + 1, kRing);
+    s_newest_suspect = suspect;
+    std::memcpy(s_ring_view[s_newest], raw_view, sizeof(s_ring_view[0]));
+  };
+  const auto pose_from_view = [](const float v[16], double t) {
+    CamPose p;
+    p.t = t;
+    QuatFromView(v, p.q);
+    CameraPosFromView(v, p.c);
+    return p;
   };
 
   // Primary source: the ~1 kHz sampler thread (precise timestamps: pose
@@ -6892,54 +7191,89 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
       s_pending.swap(g_cam_samples);
     }
     for (const RawCamSample& s : s_pending) {
-      CamPose p;
-      p.t = s.t;
-      QuatFromView(s.view, p.q);
-      for (int j = 0; j < 3; ++j) {
-        p.c[j] = -(s.view[12] * s.view[j * 4 + 0] + s.view[13] * s.view[j * 4 + 1] +
-                   s.view[14] * s.view[j * 4 + 2]);
+      bool built = false;
+      for (int k = 0; k < kBuilt && !built; ++k) {
+        built = s_built_t[k] != 0.0 && s.t - s_built_t[k] < 0.1 &&
+                std::memcmp(s_built_view[k], s.view, sizeof(s.view)) == 0;
       }
-      push_pose(p);
+      if (!built) {
+        push_pose(pose_from_view(s.view, s.t), s.view);
+      }
     }
     s_pending.clear();
   }
 
-  if (std::memcmp(s_last_view, view, sizeof(s_last_view)) != 0) {
-    std::memcpy(s_last_view, view, sizeof(s_last_view));
-    CamPose p;
-    p.t = now;
-    QuatFromView(view, p.q);
+  // One-shot reconstruction self-check: the rebuilt view_proj at this exact
+  // pose must match the guest's own (catches any convention drift).
+  static bool s_checked = false;
+  if (!s_checked) {
+    s_checked = true;
+    CamPose p = pose_from_view(view, view_t);
     std::memcpy(p.c, raw_cam, sizeof(p.c));
-    // One-shot reconstruction self-check: the rebuilt view_proj at this
-    // exact pose must match the guest's own (catches any convention drift).
-    static bool s_checked = false;
-    if (!s_checked) {
-      s_checked = true;
-      float test_vp[16], test_cam[3];
-      ComposeViewProj(p, proj, test_vp, test_cam);
-      float max_rel = 0.0f;
-      for (int i = 0; i < 16; ++i) {
-        const float mag = std::max(1.0f, std::fabs(raw_vp[i]));
-        max_rel = std::max(max_rel, std::fabs(test_vp[i] - raw_vp[i]) / mag);
-      }
-      REXLOG_INFO("native-scene: smooth-camera reconstruction check max_rel={:.6f}{}",
-                  max_rel, max_rel > 0.01f ? " (BAD - smoothing disabled this run)" : "");
-      if (max_rel > 0.01f) {
-        s_count = -1;
-      }
+    float test_vp[16], test_cam[3];
+    ComposeViewProj(p, proj, test_vp, test_cam);
+    float max_rel = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+      const float mag = std::max(1.0f, std::fabs(raw_vp[i]));
+      max_rel = std::max(max_rel, std::fabs(test_vp[i] - raw_vp[i]) / mag);
     }
-    // Fallback only: if the sampler has fed the ring recently, the frame-
-    // grid pose is a stale duplicate of a sampler pose; pushing it would
-    // corrupt the timestamps.
-    if (s_count >= 0 && (s_count == 0 || now - s_ring[s_newest].t > 0.05)) {
-      push_pose(p);
+    REXLOG_INFO("native-scene: smooth-camera reconstruction check max_rel={:.6f}{}",
+                max_rel, max_rel > 0.01f ? " (BAD - smoothing disabled this run)" : "");
+    if (max_rel > 0.01f) {
+      s_count = -1;
     }
   }
+
+  // This frame's camera and its sample time (g_latest_cam_tick, the stamp of
+  // the entity poses captured with it). The sampler polls every 1-2 ms, so a
+  // camera the game wrote just before the build can be missing from the
+  // ring; that happens when little render work separates the write from the
+  // build (the Stadium interior; pacing waits outside that window). The
+  // entity poses then took the PREVIOUS frame's stamp and were withheld as
+  // duplicates, and the doubled gap made a 60 Hz entity read as slower for a
+  // frame: the skater jumped a few ms back against the smooth camera, two or
+  // three times a second while skating. Such a frame camera joins the ring
+  // at the build's read time instead (never behind a newer sample), and the
+  // sampler's later copy of it is dropped above. With the sampler stalled
+  // this also keeps the ring fed at the frame rate.
+  double frame_tick = view_t;
+  if (s_count >= 0) {
+    bool found = false;
+    for (int i = 0, idx = s_newest; i < std::min(s_count, 8);
+         ++i, idx = (idx + kRing - 1) % kRing) {
+      if (std::memcmp(s_ring_view[idx], view, sizeof(s_ring_view[0])) == 0) {
+        frame_tick = s_ring[idx].t;
+        found = true;
+        break;
+      }
+    }
+    // Same plausibility gate as the sampler (perspective, unit rotation row).
+    const float r0n = view[0] * view[0] + view[1] * view[1] + view[2] * view[2];
+    if (!found && (s_count == 0 || view_t > s_ring[s_newest].t) &&
+        proj[2 * 4 + 3] == 1.0f && r0n >= 0.9f && r0n <= 1.1f &&
+        g_synpan_active.load(std::memory_order_relaxed) != 3) {
+      push_pose(pose_from_view(view, view_t), view);
+        std::memcpy(s_built_view[s_built_next], view, sizeof(s_built_view[0]));
+      s_built_t[s_built_next] = view_t;
+      s_built_next = (s_built_next + 1) % kBuilt;
+    }
+  }
+  // No later sample came back to the old path: the cut was real.
+  if (s_cut_pending && now - s_cut.t > kCutHoldS) {
+    commit_cut();
+  }
+  g_latest_cam_tick = frame_tick;
   if (s_count < 3 || now - s_ring[s_newest].t > 0.1) {
     s_play_valid = false;
     g_smooth_active = false;
     return false;
   }
+
+  // The last sample playback may use (see kConfirmS above); a held
+  // suspect sample sets neither the playback target nor the clamp.
+  const bool newest_held = s_newest_suspect && now - s_ring[s_newest].t < kConfirmS;
+  const int s_end = newest_held ? (s_newest + kRing - 1) % kRing : s_newest;
+  const int s_usable = newest_held ? s_count - 1 : s_count;
 
   // Playback clock: advance by real frame time; slew gently toward the
   // target lag point so detection-time noise never becomes pose velocity.
@@ -6952,7 +7286,7 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
       REXCVAR_GET(skate3_native_render_scene_smooth_camera_filter_ms), 0.0, 200.0) *
       1e-3;
   const double lag = std::max(2.0 * s_period, filter_w * 0.5 + s_period);
-  const double target = s_ring[s_newest].t - lag;
+  const double target = s_ring[s_end].t - lag;
   if (!s_play_valid) {
     s_play = target;
     s_play_valid = true;
@@ -6971,15 +7305,15 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
   // when I stop panning"). Parked at the newest sample, the smoothed pose
   // settles exactly onto the raw stop pose and every later handoff is
   // seamless.
-  s_play = std::min(s_play, s_ring[s_newest].t);
+  s_play = std::min(s_play, s_ring[s_end].t);
 
   // Evaluate the piecewise-linear pose signal at an arbitrary time by
   // bracketing in the ring (samples are time-ordered oldest -> newest) and
   // slerping. Clamps to the ring's ends.
   const auto eval_ring = [&](double t_eval) {
-    int hi = s_newest;
-    int lo = (s_newest + kRing - 1) % kRing;
-    for (int step = 1; step < s_count - 1; ++step) {
+    int hi = s_end;
+    int lo = (s_end + kRing - 1) % kRing;
+    for (int step = 1; step < s_usable - 1; ++step) {
       if (s_ring[lo].t <= t_eval) {
         break;
       }
@@ -7018,7 +7352,7 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
     float qref[4] = {};
     for (int k = 0; k < kTaps; ++k) {
       const double tt = std::min(s_play - filter_w * 0.5 + (k + 0.5) * filter_w / kTaps,
-                                 s_ring[s_newest].t);
+                                 s_ring[s_end].t);
       const CamPose s = eval_ring(tt);
       float sq[4] = {s.q[0], s.q[1], s.q[2], s.q[3]};
       if (k == 0) {
@@ -9762,16 +10096,15 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
   }
   // Camera position from the view matrix (+0x20, row-vector convention):
-  // cam = -t * R^T.
+  // cam = -t * R^-1 (CameraPosFromView: a shaken camera's R is not
+  // orthonormal).
   float cam_view[16];
   for (int i = 0; i < 16; ++i) {
     cam_view[i] = LoadGuestF32(base, viewcam + 0x20 + i * 4);
   }
-  for (int j = 0; j < 3; ++j) {
-    scene.cam_pos[j] =
-        -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-          cam_view[14] * cam_view[j * 4 + 2]);
-  }
+  const double cam_view_t =
+      std::chrono::duration<double>(PerfClock::now().time_since_epoch()).count();
+  CameraPosFromView(cam_view, scene.cam_pos);
   // The game's projection uses a negative x scale which already yields
   // correct D3D NDC orientation; use the view*proj matrix as captured.
   // (Negating column 0 here mirrors the image left-right.)
@@ -10270,8 +10603,8 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       }
     }
     float smooth_vp[16], smooth_cam[3];
-    if (SmoothCamera(cam_view, proj, scene.view_proj, scene.cam_pos, now_s, smooth_vp,
-                     smooth_cam)) {
+    if (SmoothCamera(cam_view, proj, scene.view_proj, scene.cam_pos, cam_view_t, now_s,
+                     smooth_vp, smooth_cam)) {
       std::memcpy(scene.view_proj, smooth_vp, sizeof(smooth_vp));
       std::memcpy(scene.cam_pos, smooth_cam, sizeof(smooth_cam));
       // Keep the skater/NPCs/props in phase with the smoothed camera:
@@ -10306,6 +10639,10 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     std::unordered_set<uint64_t> submitted;
     const size_t published = scene.items.size();
     submitted.reserve(published);
+    // Statics the game started drawing this frame (new keys, or back after a gap): what a dropped item
+    // may have moved to or been replaced by.
+    static std::vector<RetainShape> s_arrivals;
+    s_arrivals.clear();
     for (size_t i = 0; i < published; ++i) {
       const DrawItem& it = scene.items[i];
       if (it.skinned || it.cloth_quads || it.ropa || it.pending ||
@@ -10319,7 +10656,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         continue;  // growth backstop
       }
       auto [slot, inserted] = g_retained_items.try_emplace(key);
+      if (inserted || slot->second.last_seen + 1 < now) {
+        s_arrivals.push_back(RetainShapeOf(it));
+      }
       slot->second.last_seen = now;
+      slot->second.gone_tick = 0.0;
       // Copy the item core on first sight and whenever its payload identity
       // or transform moved on; a retained copy with a stale fingerprint
       // skips at draw (see draw_item's retained gate) and would re-tear.
@@ -10330,22 +10671,45 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         slot->second.item.selected = false;
       }
     }
-    // TTL bounds how long a never-resubmitted entry lives (streaming reuses
-    // arena addresses; the render side additionally fingerprint-gates
-    // retained draws). ~90 guest frames = 0.6-1.5 s across fps caps,
-    // far beyond the smoothing lag it needs to cover.
-    constexpr uint64_t kRetainTtlFrames = 90;
+    // TTL (kRetainTtlFrames) bounds how long a never-resubmitted entry lives
+    // (streaming reuses arena addresses; the render side additionally
+    // fingerprint-gates retained draws). ~90 guest frames = 0.6-1.5 s across
+    // fps caps, far beyond the smoothing lag it needs to cover.
+    SortRetainArrivals(s_arrivals);
+    // Retimed drop (skate3_native_render_scene_retain_retimed): the rendered pose is the camera at
+    // g_smooth_play, ~42 ms (2.5 frames at 60) behind the game's. A static the game stopped drawing
+    // INSIDE its own view (its occlusion volumes or screen-size test, run from its newer camera) is
+    // still in the set the game drew at the rendered moment until that moment reaches the first frame
+    // without it (capped at kRetimeMaxFrames in case the clocks disagree).
+    const bool retimed = REXCVAR_GET(skate3_native_render_scene_retain_retimed) && g_smooth_active;
+    const double cam_tick = std::max(g_latest_cam_tick, 1e-9);
+    int64_t replace_budget = 200000;  // arrival scans per frame (a few thousand in fast turns)
     for (auto rit = g_retained_items.begin(); rit != g_retained_items.end();) {
       if (submitted.find(rit->first) != submitted.end()) {
         ++rit;
         continue;
       }
-      const RetainedItem& r = rit->second;
-      // Unsubmitted + visible to the guest camera = the game really removed
-      // it. The 0.97 margin shrinks the tested frustum so bounds poking
-      // just inside an edge still count as view-culled.
-      if (now - r.last_seen > kRetainTtlFrames ||
-          !ItemOutsideFrustum(r.item, guest_vp, 0.97f / wide_hor_scale)) {
+      RetainedItem& r = rit->second;
+      RetainFacts facts;
+      facts.frames_missing = now - r.last_seen;
+      facts.first_missing = r.gone_tick == 0.0;
+      if (facts.first_missing) r.gone_tick = cam_tick;
+      facts.gone_tick = r.gone_tick;
+      facts.play = g_smooth_play;
+      facts.retimed = retimed;
+      // The 0.97 margin shrinks the tested frustum so bounds poking just
+      // inside an edge still count as view-culled.
+      facts.in_guest_view = facts.frames_missing <= kRetainTtlFrames &&
+                            !ItemOutsideFrustum(r.item, guest_vp, 0.97f / wide_hor_scale);
+      // Moved: the copy at the old place is a ghost (a moving prop or rigid attachment at the trailing
+      // edge left a trail of them while the frustum rule kept each old position). Checked on the
+      // first frame without it, when the new key arrives.
+      RetainShape shape;
+      if (facts.first_missing || facts.in_guest_view) shape = RetainShapeOf(r.item);
+      const RetainVerdict verdict =
+          DecideRetained(facts, [&] { return RetainMoved(shape, s_arrivals); },
+                         [&] { return RetainReplaced(shape, s_arrivals, replace_budget); });
+      if (verdict != RetainVerdict::kKeep) {
         rit = g_retained_items.erase(rit);
         continue;
       }
@@ -10413,11 +10777,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         for (int i = 0; i < 16; ++i) {
           g_synpan_proj0[i] = LoadGuestF32(base, viewcam + 0x60 + i * 4);
         }
-        for (int j = 0; j < 3; ++j) {
-          g_synpan_c0[j] =
-              -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-                cam_view[14] * cam_view[j * 4 + 2]);
-        }
+        CameraPosFromView(cam_view, g_synpan_c0);
         g_synpan_t0 = syn_now;
         g_synpan_step_phase = 0.0;
         g_synpan_ema_dt = 0.0;
@@ -11045,6 +11405,10 @@ extern "C" REX_FUNC(sub_82802A00) {
     }
   }
   __imp__sub_82802A00(ctx, base);
+  // The main camera as the game just stored it feeds the camera smoother.
+  if (mtx != 0 && cam != 0 && cam == ns::g_sampler_viewcam.load(std::memory_order_relaxed)) {
+    ns::OnMainCameraSet(base, cam);
+  }
 }
 
 // Sk8::CameraPresentation::GetMatrix(bool) const (sret Matrix44Affine in r3):
