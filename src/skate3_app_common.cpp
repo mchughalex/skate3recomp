@@ -1,6 +1,7 @@
 #include "skate3_app_common.h"
 
 #include "skate3_benchmark.h"
+#include "skate3_crash_report.h"
 #include "skate3_demo_path.h"
 #include "skate3_fov.h"
 #include "skate3_freecam_input.h"
@@ -806,6 +807,7 @@ void Skate3BaseApp::OnPostSetup() {
   if (window()) {
     skate3::freecam_input::Register(window());
   }
+  skate3::crash_report::Install();
 
   if (auto* input_system = static_cast<rex::input::InputSystem*>(runtime()->input_system())) {
     input_system->SetActiveCallback([this]() {
