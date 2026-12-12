@@ -166,6 +166,11 @@ struct DrawItem {
   // 2 = ocean.reflection (the baked horizon reflection sheet, height-ramp
   // alpha). Exact branches gated on the frame's ocean rows.
   uint8_t water_ocean = 0;
+  // Still water (pools, fountains): 1 = water.default (water_defaultPS,
+  // opaque), 2 = water.alpha (wateralpha_defaultPS, alpha floor 0.5). The
+  // surface is the executable's 30-frame PCA normal animation; exact branch
+  // = family 37 (scene_water.hlsli ShadeStillWater).
+  uint8_t water_still = 0;
   uint32_t water_normal;
   // `normal2` channel: the ocean's second PCA normal component map (the
   // flowingwater families ignore it).
@@ -230,7 +235,8 @@ struct DrawItem {
   // 12 = incandescent.default, 13 = environment.reflective_trans
   // (transparentenvironmentreflective: blended glass, alpha sub-pass),
   // 14 = incandescent.backlituvscroll (scrollincandescent: the emissive
-  // time-scrolled LED chyron band), 20 = trafficlight.one / .two (signal
+  // time-scrolled LED chyron band), 15 = animated.flag (vertexanimate:
+  // waving flags, lightmapped), 20 = trafficlight.one / .two (signal
   // lamps whose lit/unlit UV follows FrameScene::traffic_rows).
   uint8_t env_family = 0;
   // trafficlight.one (1) / trafficlight.two (2) family selector for env_family 20.
