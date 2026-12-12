@@ -69,6 +69,8 @@ REXCVAR_DECLARE(bool, native_render_suppress_emulated_draws);
 REXCVAR_DECLARE(int32_t, native_render_targeted_readback_min_interval_ms);
 REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_2d);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_particles);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_particles_log);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_backface_cull);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_bloom);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_boot_native);
@@ -3378,6 +3380,75 @@ bool EnsureSplineLayer(const NativeGuestOutputRenderContext& context) {
   return true;
 }
 
+// Particle effects pipeline (particle.hlsl; see CaptureParticleDraw): the game's lionREC pass 0 state
+// (lionREC.xml): SRCALPHA / INVSRCALPHA, alpha test >= 1 (in the shader), depth test, no depth write; the
+// quads face the camera or tumble, so no culling. Rebuilt with the scene family (HDR / MSAA / showcase).
+// A failure only hides the particles (logged once).
+bool EnsureParticlePso(const NativeGuestOutputRenderContext& context) {
+  nrhi::Device* device = context.device;
+  if (g_r.pso_particle != nullptr) {
+    device->DestroyDeferred(g_r.pso_particle);
+    g_r.pso_particle = nullptr;
+  }
+  if (g_r.particle_failed) return false;
+  nrhi::ShaderMacro defs[3];
+  uint32_t def_count = 0;
+  if (g_r.hdr_active) defs[def_count++] = {"HDR", "1"};
+  if (g_r.showcase_shaders) defs[def_count++] = {"SHOWCASE", "1"};
+  defs[def_count] = {nullptr, nullptr};
+  char variant[24];
+  std::snprintf(variant, sizeof(variant), "%s%s%s", g_r.hdr_active ? "HDR=1" : "",
+                g_r.hdr_active && g_r.showcase_shaders ? ";" : "", g_r.showcase_shaders ? "SHOWCASE=1" : "");
+  nrhi::Shader* vs = device->CreateShader(
+      MakeShaderDesc(nrhi::ShaderStage::kVertex, "particle.hlsl", kShaderParticleSource, "vs_main", nullptr, ""));
+  nrhi::Shader* ps = device->CreateShader(MakeShaderDesc(nrhi::ShaderStage::kPixel, "particle.hlsl",
+                                                         kShaderParticleSource, "ps_main",
+                                                         def_count != 0 ? defs : nullptr, variant));
+  if (vs == nullptr || ps == nullptr) {
+    REXLOG_ERROR("native-scene: particle shader compile failed; particle effects stay hidden");
+    if (vs) device->DestroyDeferred(vs);
+    if (ps) device->DestroyDeferred(ps);
+    g_r.particle_failed = true;
+    return false;
+  }
+  static constexpr nrhi::InputElementDesc input_particle[3] = {
+      {"POSITION", 0, 0, nrhi::Format::kR32G32B32A32_FLOAT, 0},
+      {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 16},
+      {"TEXCOORD", 1, 2, nrhi::Format::kR32G32B32A32_FLOAT, 24}};
+  nrhi::GraphicsPipelineDesc pp;
+  pp.layout = g_r.layout;
+  pp.vs = vs;
+  pp.ps = ps;
+  pp.cull = nrhi::CullMode::kNone;
+  pp.depth_clip = true;
+  pp.depth.test_enable = true;
+  pp.depth.write_enable = false;
+  pp.depth.func = nrhi::CompareFunc::kGreaterEqual;  // reversed Z
+  pp.input_elements = input_particle;
+  pp.input_element_count = 3;
+  pp.vertex_stride = 40;
+  pp.rtv_format = g_r.hdr_active ? g_r.hdr_scene_format : context.guest_output->format();
+  pp.dsv_format = nrhi::Format::kD32_FLOAT;
+  pp.sample_count = g_r.msaa;
+  pp.blend.enable = true;
+  pp.blend.src = nrhi::BlendFactor::kSrcAlpha;
+  pp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
+  pp.blend.op = nrhi::BlendOp::kAdd;
+  pp.blend.src_alpha = nrhi::BlendFactor::kZero;
+  pp.blend.dst_alpha = nrhi::BlendFactor::kOne;
+  pp.blend.op_alpha = nrhi::BlendOp::kAdd;
+  pp.blend.write_mask = 0x7;
+  g_r.pso_particle = device->CreateGraphicsPipeline(pp);
+  device->DestroyDeferred(vs);
+  device->DestroyDeferred(ps);
+  if (g_r.pso_particle == nullptr) {
+    REXLOG_ERROR("native-scene: particle pipeline creation failed; particle effects stay hidden");
+    g_r.particle_failed = true;
+    return false;
+  }
+  return true;
+}
+
 // Dynamic-shadow caster + per-tile blur/convert PSOs.
 bool EnsureShadowPsos(const NativeGuestOutputRenderContext& context) {
   nrhi::Device* device = context.device;
@@ -3487,7 +3558,7 @@ bool EnsureHeapsAndRings(const NativeGuestOutputRenderContext& context) {
 
   if (!g_r.ui_ring) {
     g_r.ui_ring = CreateUploadBuffer(
-        device, size_t(RendererState::kUiRegionSize) * RendererState::kUiRegions);
+        device, size_t(g_r.ui_region_size) * RendererState::kUiRegions);
     g_r.ui_ring_cpu = g_r.ui_ring
                           ? static_cast<uint8_t*>(device->Map(g_r.ui_ring))
                           : nullptr;
@@ -3496,6 +3567,50 @@ bool EnsureHeapsAndRings(const NativeGuestOutputRenderContext& context) {
       return false;
     }
   }
+  return true;
+}
+
+// Grows the per-frame vertex region (see RendererState::ui_region_size) so one
+// frame's `need` bytes fit with a quarter to spare: doubling, at most
+// kUiRegionMax. A new ring replaces the old one, which retires with this
+// submission (frames still in flight keep reading it). Never shrinks during a
+// session.
+bool GrowUiRing(nrhi::Device* device, uint64_t need, uint64_t spline_bytes,
+                size_t spline_draws, uint64_t particle_bytes, uint64_t twod_bytes,
+                size_t twod_draws) {
+  uint64_t size = g_r.ui_region_size;
+  while (size < need + need / 4 && size < RendererState::kUiRegionMax) {
+    size *= 2;
+  }
+  if (size <= g_r.ui_region_size || g_r.ui_ring == nullptr) {
+    return false;
+  }
+  nrhi::Buffer* ring =
+      CreateUploadBuffer(device, size_t(size) * RendererState::kUiRegions);
+  uint8_t* cpu = ring != nullptr ? static_cast<uint8_t*>(device->Map(ring)) : nullptr;
+  if (cpu == nullptr) {
+    if (ring != nullptr) {
+      device->DestroyDeferred(ring);
+    }
+    static bool s_warned = false;
+    if (!s_warned) {
+      s_warned = true;
+      REXLOG_WARN(
+          "native-scene: could not grow the per-frame vertex space to {} MB; "
+          "draws past {} MB drop",
+          size >> 20, g_r.ui_region_size >> 20);
+    }
+    return false;
+  }
+  device->DestroyDeferred(g_r.ui_ring);
+  g_r.ui_ring = ring;
+  g_r.ui_ring_cpu = cpu;
+  REXLOG_INFO(
+      "native-scene: per-frame vertex space for splines, particles and 2D grown {} -> {} MB "
+      "(a frame needs {} KB: splines {} KB in {} draws, particles {} KB, 2D {} KB in {} draws)",
+      g_r.ui_region_size >> 20, size >> 20, need >> 10, spline_bytes >> 10,
+      spline_draws, particle_bytes >> 10, twod_bytes >> 10, twod_draws);
+  g_r.ui_region_size = uint32_t(size);
   return true;
 }
 
@@ -4557,6 +4672,7 @@ bool EnsurePipeline(const NativeGuestOutputRenderContext& context) {
       }
       return false;
     }
+    EnsureParticlePso(context);  // optional: a failure only hides the particle effects
     REXLOG_INFO("native-scene: pipelines created (MSAA x{}, {}{})", g_r.msaa,
                 g_r.hdr_active ? "HDR" : "classic",
                 g_r.showcase_shaders ? ", showcase variants" : "");
@@ -10913,9 +11029,35 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     return it->second.valid ? &it->second : &g_r.white;
   };
-  const uint32_t ui_region =
-      uint32_t(frame_number % RendererState::kUiRegions) * RendererState::kUiRegionSize;
+  // Size the frame's vertex region before any pass takes from it: the
+  // published splines and 2D draws are known now (a publish landing between
+  // these reads and a pass's own snapshot is caught by ui_requested below and
+  // grows the next frame).
+  if (g_r.ui_ring_cpu != nullptr) {
+    uint64_t spline_b = 0, particle_b = 0, twod_b = 0;
+    size_t spline_n = 0, twod_n = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      for (const SplineDraw& s : g_scene_spline) {
+        spline_b += s.verts.size();
+      }
+      spline_n = g_scene_spline.size();
+      particle_b = uint64_t(g_scene_particles.verts.size()) * sizeof(float);
+      for (const Draw2d& d : g_scene_2d) {
+        twod_b += d.verts.size();
+      }
+      twod_n = g_scene_2d.size();
+    }
+    const uint64_t need = std::max(spline_b + particle_b + twod_b, g_r.ui_region_want);
+    g_r.ui_region_want = 0;
+    if (need > g_r.ui_region_size) {
+      GrowUiRing(context.device, need, spline_b, spline_n, particle_b, twod_b, twod_n);
+    }
+  }
+  const uint32_t ui_cap = g_r.ui_region_size;
+  const uint32_t ui_region = uint32_t(frame_number % RendererState::kUiRegions) * ui_cap;
   uint32_t ui_offset = 0;
+  uint64_t ui_requested = 0;  // every pass's asked-for bytes, drawn or not
 
   // Splines retain world depth/MSAA and guest draw order. HDR keeps their
   // gamma-space blends in a separate layer until the scene is tone mapped.
@@ -10937,7 +11079,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     for (const SplineDraw& s : scene_spline) {
       const uint32_t bytes = uint32_t(s.verts.size());
-      if (bytes == 0 || ui_offset + bytes > RendererState::kUiRegionSize) {
+      ui_requested += bytes;
+      if (bytes == 0 || ui_offset + bytes > ui_cap) {
         continue;
       }
       std::memcpy(g_r.ui_ring_cpu + ui_region + ui_offset, s.verts.data(), bytes);
@@ -10973,6 +11116,65 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     if (hdr_on && !scene_spline.empty()) {
       cmd->SetRenderTargets(scene_color, use_depth ? g_r.depth : nullptr);
+    }
+  }
+
+  // Particle effects (CaptureParticleDraw / particle.hlsl): one draw per effect type in the game's order,
+  // textured from its fetch slot 0 (particletextures.rx2).
+  if (REXCVAR_GET(skate3_native_render_scene_particles) && g_r.pso_particle != nullptr &&
+      g_r.ui_ring_cpu != nullptr) {
+    ParticleFrame frame;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      frame = g_scene_particles;
+    }
+    uint32_t drawn_particles = 0, particle_batches = 0, particles_waiting = 0, particles_over = 0;
+    float consts[20];
+    std::memcpy(consts, vp_rev_f, sizeof(float) * 16);
+    // gate.zw = the showcase blackout gate (see the spline pass above).
+    const auto side_visible = [](float v) {
+      return v < 255.5f || ((uint32_t(v + 0.5f) - 256u) & 1024u) == 0u;
+    };
+    consts[18] = g_r.showcase_rows[2];
+    consts[19] = float((side_visible(g_r.showcase_rows[0]) ? 1 : 0) | (side_visible(g_r.showcase_rows[1]) ? 2 : 0));
+    for (const ParticleBatch& b : frame.batches) {
+      ++particle_batches;
+      const uint32_t bytes = b.count * 40u;
+      if (b.count == 0 || size_t(b.first + b.count) * 10 > frame.verts.size()) continue;
+      ui_requested += bytes;
+      if (ui_offset + bytes > ui_cap) {
+        ++particles_over;
+        continue;
+      }
+      const GuestTexture* tex = resolve_2d_texture(b.fetch);
+      if (tex == nullptr) {
+        ++particles_waiting;  // decode in flight: skip a frame
+        continue;
+      }
+      std::memcpy(g_r.ui_ring_cpu + ui_region + ui_offset, frame.verts.data() + size_t(b.first) * 10, bytes);
+      // The texture's own addressing (fetch word 0 clamp_x, bits 10-12: 0 = wrap).
+      consts[16] = ((b.fetch[0] >> 10) & 7u) == 0 ? 1.0f : 0.0f;
+      consts[17] = 0.0f;
+      cmd->SetPipeline(g_r.pso_particle);
+      cmd->SetRootConstants(0, 20, consts, 0);
+      cmd->SetTexture(1, tex->srv);
+      cmd->SetVertexBuffer(g_r.ui_ring, ui_region + ui_offset, bytes, 40);
+      cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+      cmd->Draw(b.count, 0);
+      ui_offset += bytes;
+      drawn_particles += b.count / 6;
+    }
+    static int64_t s_next_log_ms = 0;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (!frame.batches.empty() && now_ms >= s_next_log_ms &&
+        REXCVAR_GET(skate3_native_render_scene_particles_log)) {
+      s_next_log_ms = now_ms + 5000;
+      REXLOG_INFO("native-scene: particles this frame: {} effect draws, {} particles drawn, {} draws waiting "
+                  "for a texture decode, {} over the vertex space (first texture fetch {:08X} {:08X} {:08X})",
+                  particle_batches, drawn_particles, particles_waiting, particles_over,
+                  frame.batches[0].fetch[0], frame.batches[0].fetch[1], frame.batches[0].fetch[2]);
     }
   }
 
@@ -11961,7 +12163,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         if (bytes == 0 || d.stride != 28) {
           return;
         }
-        if (ui_offset + bytes > RendererState::kUiRegionSize) {
+        ui_requested += bytes;
+        if (ui_offset + bytes > ui_cap) {
           g_draws_2d_dropped.fetch_add(1, std::memory_order_relaxed);
           return;
         }
@@ -12233,6 +12436,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                nrhi::ResourceState::kGuestOutput);
   cmd->FlushBarriers();
   cmd->ProfileRegion(nrhi::ProfileStage::kTail);
+  // A frame that asked for more vertex space than its region (the published
+  // lists changed after the sizing above) grows the region for the next frame.
+  if (ui_requested > ui_cap) {
+    g_r.ui_region_want = std::max(g_r.ui_region_want, ui_requested);
+  }
 
   const uint64_t tail_ns =
       uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(

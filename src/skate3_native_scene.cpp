@@ -386,6 +386,14 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_selection_outline, true, "Skate 3
                     "game stencil-marks the selected object after the sky and a postfx "
                     "edge-detect adds the blue contour (postfx_edgedetectstencil port)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_particles, true, "Skate 3",
+                    "Draw the game's particle effects (dirt, grass, leaves, pebbles, dust poofs, manhole "
+                    "steam, camera flashes: the lionREC particle pass) inside the native scene pass")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_particles_log, false, "Skate 3",
+                    "Log the native particle capture: refused draws, the first captured pass and a "
+                    "per-5-second summary of the particle draws")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_quadlists, false, "Skate 3",
                     "Render captured non-indexed quad-list draws. Off by default: every "
                     "quad-list capture seen so far is a PARTICLE system (disjoint 2-4cm "
@@ -2772,6 +2780,7 @@ bool ToggleSceneEnabled() {
       std::lock_guard<std::mutex> lock(g_2d_mutex);
       g_scene_2d.clear();
       g_scene_spline.clear();
+      g_scene_particles.clear();
     }
     // Warm up before taking over: after a long emulated stretch the decode
     // caches can be cold/stale, and the takeover frame would pay the whole
@@ -4671,11 +4680,16 @@ uint32_t CaptureDynamicState(uint8_t* base, uint32_t ctx, bool world_path,
   return uint32_t(index + 1);
 }
 
+// The game's particle pass (sub_82D9BEA0, hooked at the end of this file) is running on this thread: its
+// DrawVertices are the lionREC quad lists (CaptureParticleDraw).
+static thread_local bool t_particle_pass = false;
+
 uint32_t CaptureClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6,
                           uint32_t r7, uint32_t* out_key) {
   (void)r4;
   (void)r7;
-  if (!SceneEnabled() || r6 != 0x80000000u ||
+  // The particle pass has its own capture (CaptureParticleDraw); this untextured quad path stays off it.
+  if (!SceneEnabled() || r6 != 0x80000000u || t_particle_pass ||
       !REXCVAR_GET(skate3_native_render_scene_quadlists)) {
     return 0;
   }
@@ -4810,10 +4824,95 @@ void OnSetStreamSource(uint32_t stream, uint32_t vb_obj, uint32_t offset, uint32
   }
 }
 
+// Particle effects: the game's particle system ("lion": ParticleManager, cParticleEffect with cLeafEffect /
+// cPebbleEffect / cWaterEffect, built by sub_82D9B640 for effect types 2 / 5 / 8; the data/particles/*.lef
+// effects in miscload.big; textures in data/content/textures/particletextures.rx2: steam, dust, pebble,
+// grass, leaf, fluff, cameraflash, water). sub_82D9BEA0 draws them once per frame: for each of its 15
+// effect types with live particles, SetStreamSource(0, that type's ping-pong vertex buffer), its texture on
+// fetch slot 0, then DrawVertices(D3DPT_QUADLIST 13, 0, 4 * particles) with the lionREC material. The vertex
+// declaration (sub_82D9BC38): +0 FLOAT3 world position, +12 D3DCOLOR, +16 FLOAT2 uv; stride 24 (the stream
+// source says stride 1: the declaration carries it). The emulated frame draws them; the native scene had no
+// path (the quad-list capture, skate3_native_render_scene_quadlists, drew them untextured).
+static std::atomic<uint64_t> g_particle_refused{0};
+
+static void CaptureParticleDraw(uint8_t* base, uint32_t start_vertex, uint32_t vertex_count) {
+  const uint32_t vb_obj = g_cur_streams[0][0].load(std::memory_order_relaxed);
+  const uint32_t offset = g_cur_streams[0][1].load(std::memory_order_relaxed);
+  const uint32_t device = g_device.load(std::memory_order_relaxed);
+  const bool log = REXCVAR_GET(skate3_native_render_scene_particles_log);
+  constexpr uint32_t kStride = 24;
+  constexpr uint32_t kMaxVertices = 4 * 4096;
+  const auto refuse = [&](const char* why) {
+    if (g_particle_refused.fetch_add(1, std::memory_order_relaxed) < 8 && log)
+      REXLOG_WARN("native-scene: particle draw not captured ({}): vb {:08X} offset {} start {} vertices {}", why,
+                  vb_obj, offset, start_vertex, vertex_count);
+  };
+  if (device < 0x10000 || !GuestReadableApprox(base, vb_obj)) return refuse("no stream / device");
+  if (vertex_count < 4 || vertex_count % 4 != 0 || vertex_count > kMaxVertices) return refuse("vertex count");
+  const uint32_t vb_base = REX_LOAD_U32(vb_obj + 0x18) & 0xFFFFFFFCu;
+  const uint32_t vb_bytes = REX_LOAD_U32(vb_obj + 0x20);
+  const uint32_t first = offset + start_vertex * kStride, bytes = vertex_count * kStride;
+  if (vb_base < 0x10000 || (vb_bytes != 0 && first + bytes > vb_bytes)) return refuse("outside its buffer");
+  thread_local std::vector<uint8_t> raw;
+  raw.resize(bytes);
+  if (!GuestTryCopy(raw.data(), base + vb_base + first, bytes)) return refuse("unreadable");
+  const auto be32 = [&](uint32_t at) {
+    return (uint32_t(raw[at]) << 24) | (uint32_t(raw[at + 1]) << 16) | (uint32_t(raw[at + 2]) << 8) |
+           raw[at + 3];
+  };
+  const auto bef = [&](uint32_t at) { return std::bit_cast<float>(be32(at)); };
+  ParticleBatch batch;
+  for (int i = 0; i < 6; ++i) batch.fetch[i] = REX_LOAD_U32(device + 0x480 + 0 * 24 + i * 4);
+  thread_local std::vector<float> out;
+  out.clear();
+  uint32_t skipped = 0;
+  for (uint32_t q = 0; q < vertex_count / 4; ++q) {
+    float v[4][10];
+    bool ok = true;
+    for (int k = 0; k < 4 && ok; ++k) {
+      const uint32_t at = (q * 4 + k) * kStride;
+      const uint32_t c = be32(at + 12);  // D3DCOLOR 0xAARRGGBB
+      const float vals[10] = {bef(at), bef(at + 4), bef(at + 8), 1.0f, bef(at + 16), bef(at + 20),
+                              float((c >> 16) & 0xFF) / 255.0f, float((c >> 8) & 0xFF) / 255.0f,
+                              float(c & 0xFF) / 255.0f, float(c >> 24) / 255.0f};
+      for (int i = 0; i < 10 && ok; ++i) ok = std::isfinite(vals[i]) && std::fabs(vals[i]) <= 1e5f;
+      std::memcpy(v[k], vals, sizeof(vals));
+    }
+    if (!ok) {
+      ++skipped;
+      continue;
+    }
+    for (const int k : {0, 1, 2, 0, 2, 3}) out.insert(out.end(), v[k], v[k] + 10);
+  }
+  if (out.empty()) return refuse("no finite particle");
+  static std::atomic<bool> logged{false};
+  if (log && !logged.exchange(true)) {
+    const float* p = out.data();
+    REXLOG_INFO("native-scene: particle pass captured: {} particles ({} skipped), first at ({:.2f}, {:.2f}, "
+                "{:.2f}) uv ({:.2f}, {:.2f}) colour {:08X}, camera ({:.2f}, {:.2f}, {:.2f}), texture fetch "
+                "{:08X} {:08X} {:08X}",
+                out.size() / 60, skipped, p[0], p[1], p[2], p[4], p[5], be32(12), g_fog_cam[0], g_fog_cam[1],
+                g_fog_cam[2], batch.fetch[0], batch.fetch[1], batch.fetch[2]);
+  }
+  g_draws_particles.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_2d_mutex);
+  // One frame's worth (16384 vertices, 640 KB of the per-frame vertex space shared with the splines and 2D).
+  if (g_frame_particles.verts.size() + out.size() > size_t(16384) * 10) return;
+  batch.first = uint32_t(g_frame_particles.verts.size() / 10);
+  batch.count = uint32_t(out.size() / 10);
+  g_frame_particles.verts.insert(g_frame_particles.verts.end(), out.begin(), out.end());
+  g_frame_particles.batches.push_back(batch);
+}
+
 void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t r6,
                 uint32_t r7) {
   g_draw_seq.fetch_add(1, std::memory_order_relaxed);
   const uint32_t flags2d = Phase2dFlags();
+  // The particle pass's quad lists (DrawVertices: r4 start vertex, r5 vertex count).
+  if (func == 1 && t_particle_pass && SceneEnabled() && REXCVAR_GET(skate3_native_render_scene_particles)) {
+    GuestReadRecoveryScope guest_read_recovery(base);
+    CaptureParticleDraw(base, r4, r5);
+  }
   if (flags2d == 0 && SceneEnabled()) CaptureScreenFxState(base);
   if (func == 0 && flags2d == 0 && ActiveHallOfMeatShader(base)) {
     g_frame_hom_seen.store(true, std::memory_order_relaxed);
@@ -8549,6 +8648,9 @@ void PublishSplineDraws(uint8_t* base) {
   }
   std::lock_guard<std::mutex> lock(g_2d_mutex);
   g_scene_spline = std::move(published);
+  // The frame's particle effects (CaptureParticleDraw: already world space).
+  std::swap(g_scene_particles, g_frame_particles);
+  g_frame_particles.clear();
 }
 
 void GetCapturedSunDir(float out[3]) {
@@ -11094,3 +11196,13 @@ extern "C" REX_FUNC(sub_827E1E30) {
   }
 }
 
+
+// The game's particle pass (lionREC; see CaptureParticleDraw): r3 the particle renderer, r4 the particle
+// manager. Marks this thread so the pass's DrawVertices are captured as particles.
+extern "C" REX_FUNC(sub_82D9BEA0) {
+  namespace ns = skate3::native_scene;
+  const bool outer = ns::t_particle_pass;
+  ns::t_particle_pass = true;
+  __imp__sub_82D9BEA0(ctx, base);
+  ns::t_particle_pass = outer;
+}
