@@ -390,6 +390,7 @@ set(SKATE3_NATIVE_SHADER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/ssao.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/hdr.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/ssr.hlsl
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/particle.hlsl
 )
 # Shared .hlsli headers, inlined into the embedded sources by
 # EmbedShaders.cmake: the embed must rerun when any of them changes.

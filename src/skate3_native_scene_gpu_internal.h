@@ -861,6 +861,10 @@ struct RendererState {
   // no z-write): darken = straight alpha, default = additive glow.
   nrhi::Pipeline* pso_spline_darken = nullptr;
   nrhi::Pipeline* pso_spline_default = nullptr;
+  // Particle effects (particle.hlsl, CaptureParticleDraw), drawn after the neon splines: lionREC's
+  // SRCALPHA / INVSRCALPHA blend, depth test without depth write. A failure only hides the particles.
+  nrhi::Pipeline* pso_particle = nullptr;
+  bool particle_failed = false;
   // HDR layer: gamma RGB plus accumulated darken coverage in alpha.
   nrhi::Pipeline* pso_spline_composite = nullptr;
   nrhi::Texture* spline_layer = nullptr;
@@ -984,7 +988,8 @@ struct RendererState {
   // Render thread only.
   std::unordered_set<uint64_t> world_shadow_drawn;
   // Per-frame vertex space shared, in draw order, by the in-world neon
-  // splines (route ribbons, waypoint beams) and every 2D draw (HUD, menus).
+  // splines (route ribbons, waypoint beams), the particle effects and every
+  // 2D draw (HUD, menus).
   // kUiRegions frames rotate through the ring. ui_region_size starts at
   // kUiRegionMin and doubles (up to kUiRegionMax) when a frame needs more: a
   // long race route's ribbons filled the fixed 1 MB, and the HUD and pause menu
