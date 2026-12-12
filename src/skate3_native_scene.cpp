@@ -34,6 +34,7 @@
 #endif
 
 #include <rex/cvar.h>
+#include <rex/graphics/app_readback.h>
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/kernel/guest_presence.h>
 #include <rex/logging.h>
@@ -385,6 +386,23 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_selection_outline, true, "Skate 3
                     "Replay the park-editor / object-mover selected-object outline: the "
                     "game stencil-marks the selected object after the sky and a postfx "
                     "edge-detect adds the blue contour (postfx_edgedetectstencil port)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_crowds, true, "Skate 3",
+                    "Draw the contest crowds: the game's crowd impostor billboards (crowdimposter_default) "
+                    "inside the native scene pass, textured from the crowd atlas the game renders each frame "
+                    "(read back to guest memory for the native decoder)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_crowds_log, false, "Skate 3",
+                    "Log the native crowd capture: refused draws, the impostor quad layout and a "
+                    "per-5-second summary of the crowd draws, atlas re-decodes and frame pairing")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_particles, true, "Skate 3",
+                    "Draw the game's particle effects (dirt, grass, leaves, pebbles, dust poofs, manhole "
+                    "steam, camera flashes: the lionREC particle pass) inside the native scene pass")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_particles_log, false, "Skate 3",
+                    "Log the native particle capture: refused draws, the first captured pass and a "
+                    "per-5-second summary of the particle draws")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_quadlists, false, "Skate 3",
                     "Render captured non-indexed quad-list draws. Off by default: every "
@@ -2772,6 +2790,8 @@ bool ToggleSceneEnabled() {
       std::lock_guard<std::mutex> lock(g_2d_mutex);
       g_scene_2d.clear();
       g_scene_spline.clear();
+      g_scene_crowd.clear();
+      g_scene_particles.clear();
     }
     // Warm up before taking over: after a long emulated stretch the decode
     // caches can be cold/stale, and the takeover frame would pay the whole
@@ -4671,11 +4691,16 @@ uint32_t CaptureDynamicState(uint8_t* base, uint32_t ctx, bool world_path,
   return uint32_t(index + 1);
 }
 
+// The game's particle pass (sub_82D9BEA0, hooked at the end of this file) is running on this thread: its
+// DrawVertices are the lionREC quad lists (CaptureParticleDraw).
+static thread_local bool t_particle_pass = false;
+
 uint32_t CaptureClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6,
                           uint32_t r7, uint32_t* out_key) {
   (void)r4;
   (void)r7;
-  if (!SceneEnabled() || r6 != 0x80000000u ||
+  // The particle pass has its own capture (CaptureParticleDraw); this untextured quad path stays off it.
+  if (!SceneEnabled() || r6 != 0x80000000u || t_particle_pass ||
       !REXCVAR_GET(skate3_native_render_scene_quadlists)) {
     return 0;
   }
@@ -4810,10 +4835,277 @@ void OnSetStreamSource(uint32_t stream, uint32_t vb_obj, uint32_t offset, uint32
   }
 }
 
+// Contest crowd impostors. Skate 3 draws a large crowd in two stages: the "Crowd Target Render" draws up to
+// six crowd characters (character_skin_crowdPS, defaultcharacter_crowdPS, defaulthair_crowdPS,
+// livingworld_stamp_crowdPS) into an impostor atlas through render-to-texture resolves, then the "Crowd
+// Imposter Render" draws every member as one 4-vertex quad with crowdimposter_defaultVS/PS sampling that
+// atlas. The native scene had no path for either, so contests showed no crowd. The first stage keeps
+// running on the emulated GPU; its resolves into the atlas are read back to guest memory
+// (rex/graphics/app_readback.h, slots 0/1 = atlas and coverage), where the native decoder reads them. The
+// billboards are captured here with the guest VS evaluated on the CPU (crowdimposter_defaultVS ucode:
+// world = V * (T * p) with rows c9-c12 / c5-c8, uv = (dot(uv, c13.xy) + c13.w, dot(uv, c14.xy) + c14.w),
+// fog f = sat(|world - c4| * c15.x + c15.y) ^ c15.z, rgb = f * c16.rgb, a = 1 + f * c16.w) and drawn in
+// the scene pass by crowd.hlsl.
+namespace {
+
+// The shader's debug path (+0x54) names crowdimposter_default (it can sit on either the VS or the PS
+// object). Read every time: shader objects are reused across map loads, and only 3D 4-vertex
+// DrawVertices calls ask (a few hundred 96-byte reads a frame during a contest).
+bool IsCrowdImpostorShader(uint8_t* base, uint32_t obj) {
+  if (obj < 0x10000) return false;
+  char path[97] = {};
+  if (!GuestTryCopy(path, base + obj + 0x54, 96)) return false;
+  path[96] = '\0';
+  return std::strstr(path, "crowdimposter_default") != nullptr;
+}
+
+std::atomic<uint64_t> g_crowd_refused{0};  // captures dropped (unreadable / unexpected vertex layout)
+
+// Guest physical byte range of a 2D texture fetch (base address, 32x32-tile padded, bytes per texel from
+// the format in fetch word 1): the readback range only has to contain the atlas resolves. Too wide a
+// range (8 bytes a texel for the 1152x640 8888 atlas) reaches into the next buffer, where the main scene
+// pass resolves.
+void CrowdTextureRange(const uint32_t fetch[6], uint32_t& start, uint32_t& length) {
+  start = fetch[1] & 0xFFFFF000u;
+  const uint32_t w = (fetch[2] & 0x1FFFu) + 1, h = ((fetch[2] >> 13) & 0x1FFFu) + 1;
+  uint32_t bytes = 4;
+  switch (fetch[1] & 0x3Fu) {  // xenos::TextureFormat
+    case 2:   // k_8
+      bytes = 1;
+      break;
+    case 26:  // k_16_16_16_16
+    case 32:  // k_16_16_16_16_FLOAT
+    case 37:  // k_32_32_FLOAT
+      bytes = 8;
+      break;
+    case 35:  // k_32_32_32_32_FLOAT
+      bytes = 16;
+      break;
+    default:
+      break;
+  }
+  length = ((fetch[0] & 3u) == 2 && start != 0) ? ((w + 31u) & ~31u) * ((h + 31u) & ~31u) * bytes : 0;
+}
+
+void CaptureCrowdDraw(uint8_t* base, uint32_t vs_bank, uint32_t start_vertex) {
+  const uint32_t vb_obj = g_cur_streams[0][0].load(std::memory_order_relaxed);
+  const uint32_t offset = g_cur_streams[0][1].load(std::memory_order_relaxed);
+  const uint32_t stride = g_cur_streams[0][2].load(std::memory_order_relaxed);
+  const uint32_t ps_bank = g_ps_bank.load(std::memory_order_relaxed);
+  const uint32_t device = g_device.load(std::memory_order_relaxed);
+  const bool log = REXCVAR_GET(skate3_native_render_scene_crowds_log);
+  const auto refuse = [&](const char* why) {
+    if (g_crowd_refused.fetch_add(1, std::memory_order_relaxed) < 8 && log) {
+      REXLOG_WARN("native-scene: crowd impostor draw not captured ({}): vb {:08X} offset {} stride {} start {}",
+                  why, vb_obj, offset, stride, start_vertex);
+    }
+  };
+  if (vs_bank < 0x10000 || ps_bank < 0x10000 || device < 0x10000 || !GuestReadableApprox(base, vb_obj)) {
+    refuse("no stream / banks");
+    return;
+  }
+  // The impostor quad's vertex declaration: float3 position, float2 texcoord (crowdimposter_defaultVS
+  // VS_IN; its two vfetches are patched from the declaration at bind time, so the stride is not in the
+  // shader). The stream source recorded for these draws says stride 1, offset 0, start 0: every member
+  // draws the same unit quad from one small buffer (vb +0x18 base, +0x20 bytes) and is placed by its VS
+  // rows. The stride is the one whose four corners read as a quad (texcoords in 0..1, a real area): the
+  // buffer's size over four first (one quad), then the stream's, then the usual strides.
+  const uint32_t vb_base = REX_LOAD_U32(vb_obj + 0x18) & 0xFFFFFFFCu;
+  const uint32_t vb_bytes = REX_LOAD_U32(vb_obj + 0x20);
+  uint8_t raw[4 * 64];
+  float p[4][3], t[4][2];
+  uint32_t used_stride = 0;
+  const uint32_t candidates[6] = {vb_bytes % 4 == 0 ? vb_bytes / 4 : 0, stride, 20, 24, 28, 32};
+  for (const uint32_t s : candidates) {
+    if (s < 20 || s > 64 || (vb_bytes != 0 && offset + (start_vertex + 4) * s > vb_bytes)) continue;
+    const uint32_t data = vb_base + offset + start_vertex * s;
+    if (data < 0x10000 || !GuestTryCopy(raw, base + data, size_t(4) * s)) continue;
+    const auto be_float = [&](uint32_t at) {
+      uint32_t v = (uint32_t(raw[at]) << 24) | (uint32_t(raw[at + 1]) << 16) | (uint32_t(raw[at + 2]) << 8) |
+                   raw[at + 3];
+      float f;
+      std::memcpy(&f, &v, 4);
+      return f;
+    };
+    bool ok = true;
+    for (int v = 0; v < 4 && ok; ++v) {
+      for (int k = 0; k < 3; ++k) {
+        p[v][k] = be_float(v * s + k * 4);
+        ok = ok && std::isfinite(p[v][k]) && std::fabs(p[v][k]) <= 1e5f;
+      }
+      for (int k = 0; k < 2; ++k) {
+        t[v][k] = be_float(v * s + 12 + k * 4);
+        ok = ok && std::isfinite(t[v][k]) && t[v][k] >= -0.01f && t[v][k] <= 1.01f;
+      }
+    }
+    // A real quad: the texcoords span an area (not four copies of one corner).
+    float umin = 2, umax = -2, vmin = 2, vmax = -2;
+    for (int v = 0; v < 4 && ok; ++v) {
+      umin = std::min(umin, t[v][0]);
+      umax = std::max(umax, t[v][0]);
+      vmin = std::min(vmin, t[v][1]);
+      vmax = std::max(vmax, t[v][1]);
+    }
+    if (ok && umax - umin > 0.5f && vmax - vmin > 0.5f) {
+      used_stride = s;
+      break;
+    }
+  }
+  if (used_stride == 0) {
+    refuse("no quad layout");
+    return;
+  }
+  static std::atomic<bool> layout_logged{false};
+  if (log && !layout_logged.exchange(true)) {
+    REXLOG_INFO("native-scene: crowd impostor quad: stride {} (stream said {}, buffer {} bytes at {:08X}), "
+                "corners uv ({:.2f},{:.2f}) ({:.2f},{:.2f}) ({:.2f},{:.2f}) ({:.2f},{:.2f})",
+                used_stride, stride, vb_bytes, vb_base, t[0][0], t[0][1], t[1][0], t[1][1], t[2][0], t[2][1],
+                t[3][0], t[3][1]);
+  }
+  float c[17][4];
+  for (int r = 0; r < 17; ++r)
+    for (int i = 0; i < 4; ++i) c[r][i] = LoadGuestF32(base, vs_bank + uint32_t(r * 4 + i) * 4);
+  const auto dot4 = [](const float* row, const float* v) {
+    return row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * v[3];
+  };
+  CrowdDraw d;
+  float corner[4][10];
+  float cu = 0.0f, cv = 0.0f;
+  for (int v = 0; v < 4; ++v) {
+    const float p4[4] = {p[v][0], p[v][1], p[v][2], 1.0f};
+    const float m[4] = {dot4(c[9], p4), dot4(c[10], p4), dot4(c[11], p4), dot4(c[12], p4)};
+    const float w[4] = {dot4(c[5], m), dot4(c[6], m), dot4(c[7], m), dot4(c[8], m)};
+    const float dx = w[0] - c[4][0], dy = w[1] - c[4][1], dz = w[2] - c[4][2];
+    float f = std::clamp(std::sqrt(dx * dx + dy * dy + dz * dz) * c[15][0] + c[15][1], 0.0f, 1.0f);
+    f = f > 0.0f ? std::pow(f, c[15][2]) : 0.0f;
+    const float u = t[v][0] * c[13][0] + t[v][1] * c[13][1] + c[13][3];
+    const float vv = t[v][0] * c[14][0] + t[v][1] * c[14][1] + c[14][3];
+    const float out[10] = {w[0], w[1], w[2], 1.0f, u, vv, f * c[16][0], f * c[16][1], f * c[16][2],
+                           1.0f + f * c[16][3]};
+    for (float x : out) {
+      if (!std::isfinite(x)) return refuse("transform");
+    }
+    std::memcpy(corner[v], out, sizeof(out));
+    cu += t[v][0] * 0.25f;
+    cv += t[v][1] * 0.25f;
+  }
+  // Two triangles in the quad's outline order (sorted around its texture centre), whatever the draw's
+  // primitive type.
+  int order[4] = {0, 1, 2, 3};
+  std::sort(order, order + 4, [&](int a, int b) {
+    return std::atan2(t[a][1] - cv, t[a][0] - cu) < std::atan2(t[b][1] - cv, t[b][0] - cu);
+  });
+  const int tri[6] = {order[0], order[1], order[2], order[0], order[2], order[3]};
+  for (int i = 0; i < 6; ++i) std::memcpy(d.verts + i * 10, corner[tri[i]], sizeof(corner[0]));
+  for (int i = 0; i < 4; ++i) {
+    d.colorize_red[i] = LoadGuestF32(base, ps_bank + uint32_t(0 * 4 + i) * 4);
+    d.colorize_blue[i] = LoadGuestF32(base, ps_bank + uint32_t(1 * 4 + i) * 4);
+  }
+  for (int i = 0; i < 6; ++i) {
+    d.diffuse_fetch[i] = REX_LOAD_U32(device + 0x480 + 3 * 24 + i * 4);
+    d.stencil_fetch[i] = REX_LOAD_U32(device + 0x480 + 4 * 24 + i * 4);
+  }
+  uint32_t start = 0, length = 0;
+  CrowdTextureRange(d.diffuse_fetch, start, length);
+  rex::graphics::SetAppResolveReadbackRange(0, start, length);
+  CrowdTextureRange(d.stencil_fetch, start, length);
+  rex::graphics::SetAppResolveReadbackRange(1, start, length);
+  std::lock_guard<std::mutex> lock(g_2d_mutex);
+  if (g_frame_crowd.size() < 1024) g_frame_crowd.push_back(d);
+  g_frame_crowd_guest_frame = rex::graphics::GuestSwapsIssued();  // this frame (see CrowdFrame)
+}
+
+}  // namespace
+
+// Particle effects: the game's particle system ("lion": ParticleManager, cParticleEffect with cLeafEffect /
+// cPebbleEffect / cWaterEffect, built by sub_82D9B640 for effect types 2 / 5 / 8; the data/particles/*.lef
+// effects in miscload.big; textures in data/content/textures/particletextures.rx2: steam, dust, pebble,
+// grass, leaf, fluff, cameraflash, water). sub_82D9BEA0 draws them once per frame: for each of its 15
+// effect types with live particles, SetStreamSource(0, that type's ping-pong vertex buffer), its texture on
+// fetch slot 0, then DrawVertices(D3DPT_QUADLIST 13, 0, 4 * particles) with the lionREC material. The vertex
+// declaration (sub_82D9BC38): +0 FLOAT3 world position, +12 D3DCOLOR, +16 FLOAT2 uv; stride 24 (the stream
+// source says stride 1: the declaration carries it). The emulated frame draws them; the native scene had no
+// path (the quad-list capture, skate3_native_render_scene_quadlists, drew them untextured).
+static std::atomic<uint64_t> g_particle_refused{0};
+
+static void CaptureParticleDraw(uint8_t* base, uint32_t start_vertex, uint32_t vertex_count) {
+  const uint32_t vb_obj = g_cur_streams[0][0].load(std::memory_order_relaxed);
+  const uint32_t offset = g_cur_streams[0][1].load(std::memory_order_relaxed);
+  const uint32_t device = g_device.load(std::memory_order_relaxed);
+  const bool log = REXCVAR_GET(skate3_native_render_scene_particles_log);
+  constexpr uint32_t kStride = 24;
+  constexpr uint32_t kMaxVertices = 4 * 4096;
+  const auto refuse = [&](const char* why) {
+    if (g_particle_refused.fetch_add(1, std::memory_order_relaxed) < 8 && log)
+      REXLOG_WARN("native-scene: particle draw not captured ({}): vb {:08X} offset {} start {} vertices {}", why,
+                  vb_obj, offset, start_vertex, vertex_count);
+  };
+  if (device < 0x10000 || !GuestReadableApprox(base, vb_obj)) return refuse("no stream / device");
+  if (vertex_count < 4 || vertex_count % 4 != 0 || vertex_count > kMaxVertices) return refuse("vertex count");
+  const uint32_t vb_base = REX_LOAD_U32(vb_obj + 0x18) & 0xFFFFFFFCu;
+  const uint32_t vb_bytes = REX_LOAD_U32(vb_obj + 0x20);
+  const uint32_t first = offset + start_vertex * kStride, bytes = vertex_count * kStride;
+  if (vb_base < 0x10000 || (vb_bytes != 0 && first + bytes > vb_bytes)) return refuse("outside its buffer");
+  thread_local std::vector<uint8_t> raw;
+  raw.resize(bytes);
+  if (!GuestTryCopy(raw.data(), base + vb_base + first, bytes)) return refuse("unreadable");
+  const auto be32 = [&](uint32_t at) {
+    return (uint32_t(raw[at]) << 24) | (uint32_t(raw[at + 1]) << 16) | (uint32_t(raw[at + 2]) << 8) |
+           raw[at + 3];
+  };
+  const auto bef = [&](uint32_t at) { return std::bit_cast<float>(be32(at)); };
+  ParticleBatch batch;
+  for (int i = 0; i < 6; ++i) batch.fetch[i] = REX_LOAD_U32(device + 0x480 + 0 * 24 + i * 4);
+  thread_local std::vector<float> out;
+  out.clear();
+  uint32_t skipped = 0;
+  for (uint32_t q = 0; q < vertex_count / 4; ++q) {
+    float v[4][10];
+    bool ok = true;
+    for (int k = 0; k < 4 && ok; ++k) {
+      const uint32_t at = (q * 4 + k) * kStride;
+      const uint32_t c = be32(at + 12);  // D3DCOLOR 0xAARRGGBB
+      const float vals[10] = {bef(at), bef(at + 4), bef(at + 8), 1.0f, bef(at + 16), bef(at + 20),
+                              float((c >> 16) & 0xFF) / 255.0f, float((c >> 8) & 0xFF) / 255.0f,
+                              float(c & 0xFF) / 255.0f, float(c >> 24) / 255.0f};
+      for (int i = 0; i < 10 && ok; ++i) ok = std::isfinite(vals[i]) && std::fabs(vals[i]) <= 1e5f;
+      std::memcpy(v[k], vals, sizeof(vals));
+    }
+    if (!ok) {
+      ++skipped;
+      continue;
+    }
+    for (const int k : {0, 1, 2, 0, 2, 3}) out.insert(out.end(), v[k], v[k] + 10);
+  }
+  if (out.empty()) return refuse("no finite particle");
+  static std::atomic<bool> logged{false};
+  if (log && !logged.exchange(true)) {
+    const float* p = out.data();
+    REXLOG_INFO("native-scene: particle pass captured: {} particles ({} skipped), first at ({:.2f}, {:.2f}, "
+                "{:.2f}) uv ({:.2f}, {:.2f}) colour {:08X}, camera ({:.2f}, {:.2f}, {:.2f}), texture fetch "
+                "{:08X} {:08X} {:08X}",
+                out.size() / 60, skipped, p[0], p[1], p[2], p[4], p[5], be32(12), g_fog_cam[0], g_fog_cam[1],
+                g_fog_cam[2], batch.fetch[0], batch.fetch[1], batch.fetch[2]);
+  }
+  g_draws_particles.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_2d_mutex);
+  // One frame's worth (16384 vertices, 640 KB of the per-frame vertex space shared with the splines and 2D).
+  if (g_frame_particles.verts.size() + out.size() > size_t(16384) * 10) return;
+  batch.first = uint32_t(g_frame_particles.verts.size() / 10);
+  batch.count = uint32_t(out.size() / 10);
+  g_frame_particles.verts.insert(g_frame_particles.verts.end(), out.begin(), out.end());
+  g_frame_particles.batches.push_back(batch);
+}
+
 void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t r6,
                 uint32_t r7) {
   g_draw_seq.fetch_add(1, std::memory_order_relaxed);
   const uint32_t flags2d = Phase2dFlags();
+  // The particle pass's quad lists (DrawVertices: r4 start vertex, r5 vertex count).
+  if (func == 1 && t_particle_pass && SceneEnabled() && REXCVAR_GET(skate3_native_render_scene_particles)) {
+    GuestReadRecoveryScope guest_read_recovery(base);
+    CaptureParticleDraw(base, r4, r5);
+  }
   if (flags2d == 0 && SceneEnabled()) CaptureScreenFxState(base);
   if (func == 0 && flags2d == 0 && ActiveHallOfMeatShader(base)) {
     g_frame_hom_seen.store(true, std::memory_order_relaxed);
@@ -5627,6 +5919,13 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
     } else {
       g_draws_2d_other.fetch_add(1, std::memory_order_relaxed);
     }
+  }
+  // Contest crowd impostors (see CaptureCrowdDraw): DrawVertices(prim, start r4, count r5 = 4). The game's
+  // shader label can sit on either object.
+  if (func == 1 && flags2d == 0 && r5 == 4 && SceneEnabled() && REXCVAR_GET(skate3_native_render_scene_crowds) &&
+      (IsCrowdImpostorShader(base, g_cur_ps_obj.load(std::memory_order_relaxed)) ||
+       IsCrowdImpostorShader(base, g_cur_vs_obj.load(std::memory_order_relaxed)))) {
+    CaptureCrowdDraw(base, bank, r4);
   }
   // In-world neon spline capture (see SplineDraw): a DrawVertices strip of
   // 12-byte float3 params on the spline shaders, bound VB object carrying
@@ -8549,6 +8848,18 @@ void PublishSplineDraws(uint8_t* base) {
   }
   std::lock_guard<std::mutex> lock(g_2d_mutex);
   g_scene_spline = std::move(published);
+  // The frame's crowd impostors (CaptureCrowdDraw: already world space), kept by guest frame for the
+  // atlas pairing (CrowdFrame).
+  if (!g_frame_crowd.empty()) {
+    CrowdFrame& kept = g_crowd_history[g_frame_crowd_guest_frame % kCrowdHistory];
+    kept.guest_frame = g_frame_crowd_guest_frame;
+    kept.draws = g_frame_crowd;
+  }
+  g_scene_crowd.swap(g_frame_crowd);
+  g_frame_crowd.clear();
+  // The frame's particle effects (CaptureParticleDraw: already world space).
+  std::swap(g_scene_particles, g_frame_particles);
+  g_frame_particles.clear();
 }
 
 void GetCapturedSunDir(float out[3]) {
@@ -11094,3 +11405,13 @@ extern "C" REX_FUNC(sub_827E1E30) {
   }
 }
 
+
+// The game's particle pass (lionREC; see CaptureParticleDraw): r3 the particle renderer, r4 the particle
+// manager. Marks this thread so the pass's DrawVertices are captured as particles.
+extern "C" REX_FUNC(sub_82D9BEA0) {
+  namespace ns = skate3::native_scene;
+  const bool outer = ns::t_particle_pass;
+  ns::t_particle_pass = true;
+  __imp__sub_82D9BEA0(ctx, base);
+  ns::t_particle_pass = outer;
+}

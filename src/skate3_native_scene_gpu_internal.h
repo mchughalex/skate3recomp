@@ -172,6 +172,10 @@ struct GuestTexture {
   // video's last frame; serving it flashed old content at every video
   // boundary; hold the quad black until fresh content commits).
   uint64_t last_change_frame = 0;
+  // Content in an app readback range (the crowd atlas and its coverage, rex/graphics/app_readback.h): the
+  // range's CPU copy count this decode was taken after. A new count re-decodes; the 8x8 probe grid cannot
+  // see those images change (its points can sit on the empty background between the characters).
+  uint32_t app_copy_count = 0;
 };
 
 // THE texture identity key: FNV-1a
@@ -861,6 +865,14 @@ struct RendererState {
   // no z-write): darken = straight alpha, default = additive glow.
   nrhi::Pipeline* pso_spline_darken = nullptr;
   nrhi::Pipeline* pso_spline_default = nullptr;
+  // Particle effects (particle.hlsl, CaptureParticleDraw), drawn after the neon splines: lionREC's
+  // SRCALPHA / INVSRCALPHA blend, depth test without depth write. A failure only hides the particles.
+  nrhi::Pipeline* pso_particle = nullptr;
+  bool particle_failed = false;
+  // Contest crowd impostors (crowd.hlsl, CaptureCrowdDraw), drawn before the particles: alpha-tested
+  // cutouts with depth write. A failure only hides the crowds.
+  nrhi::Pipeline* pso_crowd = nullptr;
+  bool crowd_failed = false;
   // HDR layer: gamma RGB plus accumulated darken coverage in alpha.
   nrhi::Pipeline* pso_spline_composite = nullptr;
   nrhi::Texture* spline_layer = nullptr;
@@ -983,8 +995,18 @@ struct RendererState {
   // zero) instead of the whole static item list. Reset on re-prime (clear).
   // Render thread only.
   std::unordered_set<uint64_t> world_shadow_drawn;
-  static constexpr uint32_t kUiRegionSize = 1u << 20;
+  // Per-frame vertex space shared, in draw order, by the in-world neon
+  // splines (route ribbons, waypoint beams), the particle effects and every
+  // 2D draw (HUD, menus).
+  // kUiRegions frames rotate through the ring. ui_region_size starts at
+  // kUiRegionMin and doubles (up to kUiRegionMax) when a frame needs more: a
+  // long race route's ribbons filled the fixed 1 MB, and the HUD and pause menu
+  // text, drawn last, were dropped.
+  static constexpr uint32_t kUiRegionMin = 1u << 20;
+  static constexpr uint32_t kUiRegionMax = 32u << 20;
   static constexpr uint32_t kUiRegions = 8;
+  uint32_t ui_region_size = kUiRegionMin;
+  uint64_t ui_region_want = 0;  // bytes a frame asked for beyond the region (grows the next frame)
   nrhi::Buffer* ui_ring = nullptr;
   uint8_t* ui_ring_cpu = nullptr;
   // Last successfully resolved words-key per streamed-art site

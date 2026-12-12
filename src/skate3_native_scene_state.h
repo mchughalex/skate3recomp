@@ -632,6 +632,50 @@ struct SplineDraw {
 };
 inline std::vector<SplineDraw> g_frame_spline;  // guarded by g_2d_mutex
 inline std::vector<SplineDraw> g_scene_spline;
+// Contest crowd impostor billboards (Skate 3 crowdimposter_default; see crowd.hlsl): one 4-vertex
+// DrawVertices per crowd member. The guest VS is evaluated at capture (CaptureCrowdDraw) into two
+// world-space triangles of 40-byte vertices {float4 world (w = 1), float2 atlas uv, float4 fog}.
+struct CrowdDraw {
+  float verts[6 * 10];
+  float colorize_red[4];   // i_colorize_red (PS c0)
+  float colorize_blue[4];  // i_colorize_blue (PS c1)
+  uint32_t diffuse_fetch[6];  // fetch slot 3: the impostor atlas (i_diffuse)
+  uint32_t stencil_fetch[6];  // fetch slot 4: its coverage (i_stencil, .b = alpha)
+};
+inline std::vector<CrowdDraw> g_frame_crowd;  // guarded by g_2d_mutex
+inline std::vector<CrowdDraw> g_scene_crowd;  // guarded by g_2d_mutex (published at frame end)
+// The game frames each crowd member's quad (i_matModelTarget, i_matTexture) to fit that frame's atlas
+// image (a raised arm shrinks the figure in its cell), so the quads must be drawn with the atlas image of
+// the SAME frame: quads from every frame over an image read back every 4th scale twitchily. Each
+// published crowd set keeps its guest frame (rex::graphics::GuestSwapsIssued() at capture); the native
+// draw takes the set whose frame matches the atlas copy's (AppResolveReadbackCopyInfo).
+struct CrowdFrame {
+  uint32_t guest_frame = 0;
+  std::vector<CrowdDraw> draws;
+};
+inline constexpr uint32_t kCrowdHistory = 8;
+inline CrowdFrame g_crowd_history[kCrowdHistory];  // guarded by g_2d_mutex, slot = guest_frame % 8
+inline uint32_t g_frame_crowd_guest_frame = 0;     // guarded by g_2d_mutex
+// Particle effects (the game's lionREC particle pass, sub_82D9BEA0; see particle.hlsl): one quad-list
+// DrawVertices per effect type with live particles. CaptureParticleDraw expands each into world-space
+// triangles of 40-byte vertices {float4 world (w = 1), float2 uv, float4 colour} appended to one frame
+// list; a batch is one effect type's draw (its texture = fetch slot 0).
+struct ParticleBatch {
+  uint32_t first = 0;  // first vertex in the frame's vertex list
+  uint32_t count = 0;  // vertices (6 per particle)
+  uint32_t fetch[6] = {};
+};
+struct ParticleFrame {
+  std::vector<float> verts;  // 10 floats per vertex
+  std::vector<ParticleBatch> batches;
+  void clear() {
+    verts.clear();
+    batches.clear();
+  }
+};
+inline ParticleFrame g_frame_particles;  // guarded by g_2d_mutex
+inline ParticleFrame g_scene_particles;  // guarded by g_2d_mutex (published at frame end)
+inline std::atomic<uint64_t> g_draws_particles{0};
 inline std::atomic<uint64_t> g_draws_spline{0};
 // Current guest shader objects and render-state shadow bank, for the 2D
 // recon recording (grouping the stream by shader / reading blend state).
