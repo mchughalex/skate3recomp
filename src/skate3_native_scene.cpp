@@ -386,6 +386,20 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_selection_outline, true, "Skate 3
                     "game stencil-marks the selected object after the sky and a postfx "
                     "edge-detect adds the blue contour (postfx_edgedetectstencil port)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_cac_stamps, true, "Skate 3",
+                    "CAC skin stamp layers (cacstamp_skin): the tattoo texture. Off = "
+                    "skin without any stamp, for A/B checks.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_cac_stamp_overlay, true, "Skate 3",
+                    "CAC skin second stamp overlay (cacstamp_skin i_decal2 x i_params.z; "
+                    "shows bruises and scrapes after a Hall of Meat bone break).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_cac_cloth_dirt, true, "Skate 3",
+                    "Draw the clothing dirt layer the game accumulates over bails "
+                    "(cac_cloth_defaultPS: the garment's decal2 dirt texture blended "
+                    "over the tinted diffuse by its alpha x i_params.y) on the player's "
+                    "cloth / leather / ropa cloth pieces.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_quadlists, false, "Skate 3",
                     "Render captured non-indexed quad-list draws. Off by default: every "
                     "quad-list capture seen so far is a PARTICLE system (disjoint 2-4cm "
@@ -2142,6 +2156,9 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
   item.scroll_u = 0.0f;
   item.scroll_v = 0.0f;
   item.decal_art = 0;
+  item.decal2_art = 0;
+  item.stamp_uv_valid = false;
+  item.cac_part = 0;
   item.hair = false;
   item.char_family = 0;
   item.char_alpha = false;
@@ -2196,6 +2213,9 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
           slot = &item.macro_tex;
         } else if (std::memcmp(text, "decal", 6) == 0) {
           slot = &item.decal_art;
+        } else if (std::memcmp(text, "decal2", 7) == 0) {
+          // cacstamp second stamp overlay / cac_cloth dirt (see DrawItem::decal2_art).
+          slot = &item.decal2_art;
         } else if (std::memcmp(text, "normal", 7) == 0) {
           // Exact match only. Consumed by the water branches (the flowing
           // ripple map / the ocean's first PCA component); other families
@@ -2317,6 +2337,12 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               // cac_alpha draws after all opaque CAC, before hair).
               item.char_alpha = std::memcmp(sub, "alpha", 6) == 0;
               item.char_noshadow = std::memcmp(sub, "default_light", 14) == 0;
+              // CAC stamp / dirt pieces (see DrawItem::cac_part).
+              item.cac_part = std::memcmp(sub, "skin", 5) == 0 ? 1
+                              : (std::memcmp(sub, "cloth", 6) == 0 ||
+                                 std::memcmp(sub, "leather", 8) == 0)
+                                  ? 2
+                                  : 0;
             }
             // environment.decal / environment.decal_tileable: graffiti and
             // painted-branding overlay meshes (see DrawItem::decal).
@@ -3654,6 +3680,38 @@ bool CaptureHallOfMeatState(uint8_t* base, DrawItem& item) {
   return true;
 }
 
+// cacstamp_skin tattoo-UV rows (see DrawItem::stamp_uv), read from the
+// accepted palette's bank right after the bone array, and the draw's own
+// stamp fetch words (DrawItem::stamp_fetch). Remembered per mesh so
+// fixup/rescue copies that skip the capture still map the tattoo.
+std::mutex g_stamp_uv_mutex;
+std::unordered_map<uint32_t, std::array<float, 6>> g_stamp_uv;
+std::unordered_map<uint32_t, std::array<uint32_t, 12>> g_stamp_fetch;
+void CaptureStampUv(uint8_t* base, uint32_t bank, uint32_t palette_base,
+                    DrawItem& item) {
+  if (item.cac_part != 1 || palette_base == 0) {
+    return;
+  }
+  const uint32_t r0 = palette_base + 183u;
+  std::array<float, 6> m{};
+  for (int r = 0; r < 2; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      m[r * 3 + c] = LoadGuestF32(base, bank + ((r0 + uint32_t(r)) * 4 + uint32_t(c)) * 4);
+    }
+  }
+  bool ok = true;
+  for (float f : m) ok = ok && f > -64.0f && f < 64.0f;
+  ok = ok && std::fabs(m[0] * m[4] - m[1] * m[3]) > 1e-6f;
+  if (!ok) {
+    return;
+  }
+  std::copy(m.begin(), m.end(), item.stamp_uv);
+  item.stamp_uv_valid = true;
+  std::lock_guard lock(g_stamp_uv_mutex);
+  if (g_stamp_uv.size() > 256) g_stamp_uv.clear();
+  g_stamp_uv[item.mesh] = m;
+}
+
 void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
   // Shadow-pass draws never stage character/vehicle PS rows: every
   // character, hair and vehicle shadowPS has an EMPTY constant table. During
@@ -3794,6 +3852,18 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
         d[12 * 4 + 2] = tint[2];
         d[12 * 4 + 3] = 1.0f;
       }
+      // cacstamp second-stamp opacity i_params.z (c22.z; editor c23.z):
+      // cacstamp_skin_defaultPS blends the decal2 overlay by its alpha x
+      // this. Rides the flat-ambient red slot, which fams 1/2 never read
+      // (their ambient is the SH rows), so every row-cache restore keeps it.
+      const float op = row(22u + plus, 2);
+      d[2 * 4 + 0] = op >= 0.0f && op <= 1.0f ? op : 0.0f;
+      // Clothing dirt level i_params.y (c22.y): cac_cloth_defaultPS lerps the
+      // tinted diffuse toward its decal2 dirt texture by dirt.a x this (0 ->
+      // 0.97 over repeated bails). Rides the flat-ambient green slot (unused
+      // by fams 1/2 like the red one above).
+      const float dirt = row(22u + plus, 1);
+      d[2 * 4 + 1] = dirt >= 0.0f && dirt <= 1.0f ? dirt : 0.0f;
     }
     // Material multiplier m_params[0].y (defaultcharacter c5.y / cacstamp
     // c14.y): the PS multiplies the lit color by it before the tone chain
@@ -3991,6 +4061,23 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
   }
   std::memcpy(item.char_rows, local, sizeof(item.char_rows));
   g_char_valid.fetch_add(1, std::memory_order_relaxed);
+  // cacstamp_skin: record the draw's own stamp fetch slots (tf6 tattoo,
+  // tf7 overlay; same slots in the editor _nis compile). The rows just
+  // validated as this shader's bank, so the device fetch shadow holds this
+  // draw's bindings.
+  if (fam == 2 && item.cac_part == 1) {
+    const uint32_t device = g_device.load(std::memory_order_relaxed);
+    uint32_t w[12];
+    if (device != 0 && GuestTryCopy(w, REX_RAW_ADDR(device + 0x480 + 6 * 24), sizeof(w))) {
+      for (uint32_t& v : w) v = BSwap32(v);
+      if ((w[0] & 3u) == 2u) {
+        std::copy_n(w, 12, item.stamp_fetch);
+        std::lock_guard lock(g_stamp_uv_mutex);
+        if (g_stamp_fetch.size() > 256) g_stamp_fetch.clear();
+        std::copy_n(w, 12, g_stamp_fetch[item.mesh].data());
+      }
+    }
+  }
   // Remember the validated rows per garment for the cross-frame fallback
   // (see g_char_rows_cache). Runaway-growth backstop only; mesh keys are
   // bounded by loaded character content in practice.
@@ -4424,6 +4511,8 @@ bool CaptureSkinnedState(uint8_t* base, uint32_t bank, uint32_t palette_base,
     CaptureHairTint(base, item, bank);
   }
   CaptureCharLighting(base, item, bank);
+  // The skin VS's tattoo-UV rows follow its bone array.
+  CaptureStampUv(base, bank, palette_base, item);
   return true;
 }
 
@@ -10928,6 +11017,30 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
             scene.cam_pos[2], m00, m11, n);
       }
       return;
+    }
+  }
+  // Tattoo-UV rows and stamp fetch words (DrawItem::stamp_uv / stamp_fetch)
+  // for skin copies that reached the scene without their own palette capture
+  // (fixups, rescues, retained).
+  {
+    std::lock_guard lock(g_stamp_uv_mutex);
+    if (!g_stamp_uv.empty() || !g_stamp_fetch.empty()) {
+      for (DrawItem& item : scene.items) {
+        if (item.char_family != 2) continue;
+        if (!item.stamp_uv_valid) {
+          const auto it = g_stamp_uv.find(item.mesh);
+          if (it != g_stamp_uv.end()) {
+            std::copy(it->second.begin(), it->second.end(), item.stamp_uv);
+            item.stamp_uv_valid = true;
+          }
+        }
+        if (item.stamp_fetch[1] == 0) {
+          const auto ft = g_stamp_fetch.find(item.mesh);
+          if (ft != g_stamp_fetch.end()) {
+            std::copy(ft->second.begin(), ft->second.end(), item.stamp_fetch);
+          }
+        }
+      }
     }
   }
   // Game shadow-pass parity (see g_frame_ortho_ctx): mark the items whose

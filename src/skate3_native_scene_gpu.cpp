@@ -69,6 +69,9 @@ REXCVAR_DECLARE(bool, native_render_suppress_emulated_draws);
 REXCVAR_DECLARE(int32_t, native_render_targeted_readback_min_interval_ms);
 REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_2d);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_cac_stamps);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_cac_stamp_overlay);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_cac_cloth_dirt);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_backface_cull);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_bloom);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_boot_native);
@@ -911,7 +914,10 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     // UV, passed RAW by the hair VS (o0.zw = uv, float2), the ocean, whose
     // VS passes the lightmap UV raw (Out.UV.zw = In.LM, no abs), and traffic
     // light lamps (fam 20), whose second texcoord is the lit-lamp diffuse UV.
-    if (item.char_family < 4 && item.water_ocean == 0 && item.env_family != 20) {
+    // CAC skin too: cacstamp_skin_defaultVS feeds its raw second texcoord
+    // into the tattoo-UV rows (no abs).
+    if (item.char_family < 4 && item.water_ocean == 0 && item.env_family != 20 &&
+        item.cac_part != 1) {
       dst[v * 14 + 5] = std::fabs(dst[v * 14 + 5]);
       dst[v * 14 + 6] = std::fabs(dst[v * 14 + 6]);
     }
@@ -9957,6 +9963,88 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           return std::clamp(i, 0, 999);
         };
         constants[48] = float(pack_trim(bx) + 1000 * pack_trim(by));
+      }
+    }
+    // CAC player skin stamps (cacstamp_skin_defaultPS): the composed tattoo
+    // texture ("decal", at the SECOND texcoord) multiplies the tinted diffuse
+    // by lerp(1, rgb, a); the "decal2" overlay (first texcoord) then blends
+    // over by its alpha x i_params.z. Both ride the t8/t9 pair (character
+    // draws never use the v2 material maps); misc.z = bind flags (1 tattoo,
+    // 2 overlay), misc.w = the overlay opacity (char_rows[2].x). Only on the
+    // exact cacstamp layout (captured family 2), never the NPC
+    // character_skin that shares the material name.
+    if (debug_mode == 0 && item.char_family == 2 && constants[39] > 1.5f &&
+        constants[39] < 2.5f && REXCVAR_GET(skate3_native_render_scene_cac_stamps) &&
+        item.cac_part == 1) {
+      uint32_t stamp_flags = 0;
+      // The draw's own bound texture (stamp_fetch, words-keyed) wins over
+      // the material channel. Address mode from the fetch words' clamp_x
+      // field (xenos ClampMode): 0/1 repeat -> wrap, 2-5 clamp/mirror-clamp
+      // to edge or halfway -> edge clamp, 6/7 clamp to border -> masked
+      // outside [0,1] (a transparent border is the multiply's neutral). The
+      // tattoo atlas covers only part of the uv range, so wrap would tile
+      // stray tattoos across the body: without draw words the tattoo uses the
+      // border, the overlay wraps. mode: 0 wrap, 1 edge, 2 border.
+      const auto stamp_tex = [&](int s, uint32_t chan, int* mode) -> const GuestTexture* {
+        const uint32_t* w = item.stamp_fetch + s * 6;
+        const GuestTexture* t = nullptr;
+        if (w[1] != 0 && (w[0] & 3u) == 2u) {
+          t = resolve_fetch_words(w, (uint64_t(item.mesh) << 3) | uint64_t(5 + s),
+                                  item.retained);
+          const uint32_t cm = (w[0] >> 10) & 7u;
+          *mode = cm <= 1 ? 0 : (cm >= 6 ? 2 : 1);
+        } else {
+          *mode = s == 0 ? 2 : 0;
+        }
+        if (t == nullptr && chan != 0) {
+          t = resolve_texture(chan, 4);
+        }
+        return t != nullptr && t != &g_r.white && t->valid && t->srv_mips != 0 ? t
+                                                                                 : nullptr;
+      };
+      // misc.z bits: 1 tattoo, 2 overlay, 4/16 tattoo edge/border,
+      // 8/32 overlay edge/border.
+      int mode0 = 2, mode1 = 0;
+      if (item.stamp_uv_valid) {
+        if (const GuestTexture* t = stamp_tex(0, item.decal_art, &mode0)) {
+          v2_detail = t;
+          stamp_flags |= 1u | (mode0 == 1 ? 4u : 0u) | (mode0 == 2 ? 16u : 0u);
+        }
+      }
+      if (item.char_rows[2 * 4 + 0] > 0.0f &&
+          REXCVAR_GET(skate3_native_render_scene_cac_stamp_overlay)) {
+        if (const GuestTexture* t = stamp_tex(1, item.decal2_art, &mode1)) {
+          v2_spec2 = t;
+          stamp_flags |= 2u | (mode1 == 1 ? 8u : 0u) | (mode1 == 2 ? 32u : 0u);
+        }
+      }
+      if (stamp_flags != 0) {
+        constants[50] = float(stamp_flags);
+        constants[51] = item.char_rows[2 * 4 + 0];
+        // Tattoo-UV rows (DrawItem::stamp_uv): mat_tint = row 0 xyz + row 1
+        // z, overlay.xy = row 1 xy (both spare on the CAC branch).
+        constants[40] = item.stamp_uv[0];
+        constants[41] = item.stamp_uv[1];
+        constants[42] = item.stamp_uv[2];
+        constants[43] = item.stamp_uv[5];
+        constants[44] = item.stamp_uv[3];
+        constants[45] = item.stamp_uv[4];
+      }
+    }
+    // Clothing dirt (cac_cloth_defaultPS): base = D^2 x c23; out =
+    // lerp(base, lerp(base, dirt.rgb, dirt.a), i_params.y) = lerp(base,
+    // dirt.rgb, dirt.a x level), the skin overlay's exact form: the same t9
+    // slot, flag 2 and misc.w. dirt = the material's decal2 channel at the
+    // first texcoord (wrap addressing); level = char_rows[2].y.
+    if (debug_mode == 0 && item.char_family == 2 && constants[39] > 1.5f &&
+        constants[39] < 2.5f && item.decal2_art != 0 &&
+        item.char_rows[2 * 4 + 1] > 0.0f &&
+        REXCVAR_GET(skate3_native_render_scene_cac_cloth_dirt) && item.cac_part == 2) {
+      const GuestTexture* t = resolve_texture(item.decal2_art, 4);
+      if (t != nullptr && t != &g_r.white && t->valid && t->srv_mips != 0) {
+        v2_spec2 = t;
+        constants[50] = 2.0f;
+        constants[51] = item.char_rows[2 * 4 + 1];
       }
     }
     // cam_pos.w = -40 selects the exact sky branch: the game computes the
