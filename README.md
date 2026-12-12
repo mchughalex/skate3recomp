@@ -177,8 +177,8 @@ after editing the HLSL.
 
 These instructions target Ubuntu 24.04 LTS on x86_64. Other distributions need
 the same toolchain shape: CMake, Ninja, Clang 20 or newer, Vulkan development
-headers, GTK 3 development headers, and SDL-compatible audio/input development
-packages.
+headers, Wayland/X11 and D-Bus development headers (for SDL's window and file
+dialogs), and SDL-compatible audio/input development packages.
 
 ReXGlue requires Clang. Clang 20 is recommended on Ubuntu because it matches the
 Linux toolchain used by the rexglue SDK CI and avoids Ubuntu 24.04's
@@ -195,7 +195,9 @@ sudo ./llvm.sh 20
 sudo apt install -y \
   git cmake ninja-build build-essential pkg-config p7zip-full \
   clang-20 lld-20 \
-  libgtk-3-dev libx11-xcb-dev \
+  libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev \
+  libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev \
+  libdbus-1-dev \
   libvulkan-dev vulkan-tools mesa-vulkan-drivers \
   libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libusb-1.0-0-dev
 ```

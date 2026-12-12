@@ -303,6 +303,7 @@ configure_file(
 )
 set(REXGLUE_ENABLE_TRACY OFF CACHE BOOL "Disable Tracy instrumentation for normal Skate 3 builds" FORCE)
 set(REXGLUE_ENABLE_PERF_COUNTERS OFF CACHE BOOL "Enable lightweight rexglue perf counter instrumentation")
+set(REXGLUE_LINUX_SDL_WINDOW ON CACHE BOOL "SDL3 window: native Wayland, no GTK (Steam Linux Runtime)" FORCE)
 
 if(WIN32)
     set(REXGLUE_RUNTIME_RC_VERSION "${SKATE3_RC_VERSION}")
