@@ -2383,6 +2383,11 @@ bool BuildItemFromMesh(uint8_t* base, uint32_t mesh, DrawItem& item) {
               item.env_family = 9;
             } else if (is("animated.tree", 14)) {
               item.env_family = 10;
+            } else if (is("animated.flag", 14)) {
+              // vertexanimate.fx: the vertex wave in vs_main, PS = lightmap
+              // x diffuse x g_ViewDotLight.x. Unclassified, the Downtown
+              // flags took the static legacy path and never waved.
+              item.env_family = 15;
             } else if (is("proxyworld.", 11)) {
               item.env_family = 11;
             } else if (is("incandescent.default", 21)) {

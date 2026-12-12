@@ -92,4 +92,10 @@ cbuffer S : register(b1) {
   // kRatioInner/kRatioMid constants), w = tile size in pixels (tap
   // clamping).
   float4 nsm_p2;
+  // Vertex animation (vertexanimate.fx flags / treeanimate.fx trees), read
+  // by vs_main: x = g_fAnimationTime (seconds), y = enable (cb[164..167]);
+  // then m_params[0..2] of animated.flag (rows 0-2) and animated.tree
+  // (rows 3-5) (cb[168..191]).
+  float4 anim_t;
+  float4 anim[6];
 };

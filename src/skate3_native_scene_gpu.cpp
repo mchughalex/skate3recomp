@@ -943,6 +943,22 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
       dst[v * 14 + 12] = dst[v * 14 + 3];
       dst[v * 14 + 13] = dst[v * 14 + 4];
     }
+    // Vertex-animated families (10 animated.tree, 15 animated.flag) have no
+    // decal art; uv3 carries TEXCOORD1.zw instead, the per-vertex wave
+    // weights of vertexanimate.fx / treeanimate.fx. 0.5 = no motion when
+    // absent.
+    if (item.env_family == 10 || item.env_family == 15) {
+      if (item.uv2_fmt == 26) {
+        decode_uv(25, item.uv2_offset + 4, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else if (item.uv2_fmt == 32) {
+        decode_uv(31, item.uv2_offset + 4, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else if (item.uv2_fmt == 38) {
+        decode_uv(37, item.uv2_offset + 8, dst[v * 14 + 12], dst[v * 14 + 13]);
+      } else {
+        dst[v * 14 + 12] = 0.5f;
+        dst[v * 14 + 13] = 0.5f;
+      }
+    }
     // Traffic light lamps (fam 20): uv3 carries TEXCOORD0.zw, the lamp's
     // status lookup (trafficlight VS: index = floor(TEXCOORD0.z * 4)). The
     // half4 case is already the decode above; a two-component first texcoord
@@ -2772,9 +2788,11 @@ bool EnsureRootSignature(const NativeGuestOutputRenderContext& context) {
     // overlay.w == 4 (pair bound).
     ld.params[5] = {nrhi::BindingParamKind::kTextureTable, 4, 2,
                     nrhi::Visibility::kPixel};
-    // Dynamic-shadow additions: per-frame receiver constants (b1).
+    // Dynamic-shadow additions: per-frame receiver constants (b1). Visible
+    // to the VS too (the vertex-animation rows); visibility costs no
+    // root-signature DWORDs.
     ld.params[6] = {nrhi::BindingParamKind::kConstantBuffer, /*b*/ 1, 1,
-                    nrhi::Visibility::kPixel};
+                    nrhi::Visibility::kAll};
     // Environment cube (t6) + blurred shadow atlas (t7) as ONE two-entry
     // table (bound together via SetTexturePair); merging them freed the
     // root-signature DWORD the v2 material table below needs.
@@ -8384,6 +8402,26 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         RendererState::kShadowCbSlice;
     float* cb = reinterpret_cast<float*>(g_r.shadow_cb_cpu + cb_offset);
     std::memset(cb, 0, RendererState::kShadowCbSlice);
+    // Vertex animation rows for vs_main (anim_t / anim, cb[164..191]):
+    // g_fAnimationTime in seconds (the same steady clock as the water
+    // scroll, wrapped hourly) + enable, then m_params[0..2] of
+    // material_animated `flag` (vertexanimate) and `tree` (treeanimate),
+    // from db.big's skatercollections: the flag rows equal Skate 2's, the
+    // tree (and shrub) rows are a 2.5 cm flutter at 10 rad/s.
+    static_assert(RendererState::kShadowCbSlice >= (164 + 28) * sizeof(float));
+    {
+      static const std::chrono::steady_clock::time_point anim_t0 =
+          std::chrono::steady_clock::now();
+      const double t =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - anim_t0).count();
+      static constexpr float kAnimRows[24] = {
+          0.0f, 1.0f, 0.0f, 0.1f, 10.0f, 9.0f, 5.0f, 0.1f, 1.0f, 6.0f, 5.0f, 0.2f,  // flag
+          0.0f, 1.0f, 0.0f, 0.025f, 10.0f, 10.0f, 10.0f, 0.025f,
+          1.0f, 2.0f, 4.0f, 0.025f};  // tree
+      cb[164] = float(t - std::floor(t / 3600.0) * 3600.0);
+      cb[165] = 1.0f;
+      std::memcpy(cb + 168, kAnimRows, sizeof(kAnimRows));
+    }
     if (shadow_ready) {
       std::memcpy(cb + 0, sh + 0, 4 * sizeof(float));    // sh_x   = PS c0
       std::memcpy(cb + 4, sh + 12, 4 * sizeof(float));   // sh_y   = PS c3
@@ -8870,7 +8908,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           REXCVAR_GET(skate3_native_render_scene_backface_cull) &&
           item.env_family != 0 && item.env_family != 7 &&
           item.env_family != 9 && item.env_family != 10 &&
-          item.env_family != 13;
+          item.env_family != 13 && item.env_family != 15;
       nrhi::Pipeline* want =
           ((buffers.two_sided_sheet || cull_family) && det3 >= 0.0f)
               ? g_r.pso_cullback
