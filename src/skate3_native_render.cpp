@@ -47,6 +47,14 @@ REXCVAR_DEFINE_DOUBLE(skate3_guest_fps_cap, 0.0, "Skate 3",
                       "~1.5 ms before the target, then spin.")
     .range(0.0, 1000.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_raise_process_priority, true, "Skate 3",
+                    "Run the game one priority level above normal (Windows: above "
+                    "normal priority class), so background work such as a compile only "
+                    "gets the CPU time the game leaves. At normal priority every game "
+                    "thread shares the CPU evenly with the background work and frames "
+                    "slow to ~25-30 fps under full load. Linux/macOS cannot raise a "
+                    "program's own priority without extra rights.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_guest_fps_cap_auto, true, "Skate 3",
                     "Derive the guest frame cap from the display the window is on: "
                     "cap a safety margin below the refresh rate (4 fps or 5%, "
@@ -228,6 +236,29 @@ void OnClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t 
   g_current_frame.push_back({3, key, 0, dyn});
 }
 
+// skate3_raise_process_priority, applied on change (guest render thread).
+void ApplyProcessPriority() {
+  static int s_applied = -1;
+  const int want = REXCVAR_GET(skate3_raise_process_priority) ? 1 : 0;
+  if (want == s_applied) {
+    return;
+  }
+  s_applied = want;
+#if defined(_WIN32)
+  if (SetPriorityClass(GetCurrentProcess(),
+                       want ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS)) {
+    REXLOG_INFO("process priority: {}", want ? "above normal" : "normal");
+  } else {
+    REXLOG_WARN("process priority: could not set {} (error {})",
+                want ? "above normal" : "normal", GetLastError());
+  }
+#else
+  if (want) {
+    REXLOG_INFO("process priority: raising it is not available on this platform; normal");
+  }
+#endif
+}
+
 // Precise guest frame pacing (see skate3_guest_fps_cap): called on the guest
 // render thread at the swap boundary. Absolute-schedule pacing (target +=
 // interval) so sleep jitter never accumulates; resyncs when the guest falls
@@ -272,6 +303,7 @@ void PaceGuestFrame() {
 }
 
 void OnFrameEnd(uint8_t* base) {
+  ApplyProcessPriority();
   PaceGuestFrame();
   // EMULATED-mode guest frame breakdown (emulated gameplay once regressed
   // from 140 to 66 fps while native stayed at cap; the native-scene perf
