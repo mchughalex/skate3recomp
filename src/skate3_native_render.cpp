@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -21,10 +22,12 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <dwmapi.h>
 #endif
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 
 REXCVAR_DEFINE_BOOL(skate3_native_render, true, "Skate 3",
@@ -59,12 +62,75 @@ REXCVAR_DEFINE_BOOL(skate3_guest_fps_cap_auto, true, "Skate 3",
                     "below it). The margin must also absorb swap-to-present "
                     "jitter: presents run with tearing allowed, so a present "
                     "landing inside the panel's minimum refresh period tears even "
-                    "under VRR. Overrides skate3_guest_fps_cap while the display "
-                    "refresh is known.")
+                    "under VRR. With tearing off, Auto paces at the refresh rate "
+                    "instead: phase-locked to the blanks under mailbox presentation "
+                    "(see skate3_guest_present_margin_ms), or left to the display "
+                    "under FIFO (the presenter backpressures guest frames). Overrides "
+                    "skate3_guest_fps_cap while the display refresh is known.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(skate3_guest_present_margin_ms, 4.0, "Skate 3",
+                      "Auto frame pacing with VRR / Tearing off (mailbox presentation): "
+                      "how long before a vertical blank each frame should finish on "
+                      "the GPU. Lower = less input latency, but it must cover the "
+                      "frame-to-frame variation of the render pipeline, or frames "
+                      "miss their blank and show as a repeated frame followed by a "
+                      "skipped one.")
+    .range(1.0, 12.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_motion_smoothing_auto, false, "Skate 3",
+                    "On: motion smoothing (the camera and actor smoothing switches) only "
+                    "while frames are shown faster than the game's 60 Hz simulation "
+                    "(120/144 Hz displays, VRR); at 60 Hz the game's own camera and actors "
+                    "are drawn with no smoothing delay (~42 ms less), but the game's own "
+                    "camera turns unevenly (about 1 in 6 turning steps off by over 10%) and "
+                    "the ground and skater look jerky. Off (default, as in the original "
+                    "recomp): smoothing whenever its switches are on.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_sim_tick_lock, true, "Skate 3",
+                    "Wake the game's 60 Hz simulation tick precisely and in step with "
+                    "the displayed frames. The game times its simulation with a one-shot "
+                    "kernel timer per tick; on PC that timer lands on a 0.5 ms grid "
+                    "(16.0/16.5/17.0 ms ticks) and drifts against the display-locked "
+                    "frames, so a step sometimes finishes just after a frame picked the "
+                    "world up: that frame shows no movement and the next one two steps "
+                    "(camera, skater and every actor at once). Locked, each tick fires "
+                    "skate3_sim_tick_lead_ms before a frame starts. While the frame "
+                    "pacing is not locked to the display (VRR, tearing, FIFO, a refresh "
+                    "rate that is not a multiple of 60 Hz) the ticks are only made "
+                    "precise. Off: the game's own timer.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(skate3_sim_tick_lead_ms, 8.0, "Skate 3",
+                      "Simulation tick lock: how long before a frame starts each tick "
+                      "fires. It must cover the step's work (about 5 ms in the city); "
+                      "every extra millisecond is a millisecond of input latency.")
+    .range(2.0, 15.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace skate3::native_render {
+
+int64_t SteadyNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 namespace {
+
+// Frame releases for the simulation tick lock (see SimTickWait): when the
+// pacer last let a guest frame go (steady_clock ns), and the display period
+// it is locked to (0 = not locked to the display).
+std::atomic<int64_t> g_release_ns{0};
+std::atomic<int64_t> g_locked_period_ns{0};
+int64_t g_pace_locked_period_ns = 0;  // PaceGuestFrame, guest render thread
+// The rate the pacer shows guest frames at (Hz; 1000 = uncapped, 0 = not
+// paced yet) and whether motion smoothing is worth running (see
+// skate3_motion_smoothing_auto); both written on the guest render thread.
+std::atomic<double> g_paced_hz{0.0};
+std::atomic<bool> g_smoothing_wanted{false};
+// Share of the full smoothing delay/filter applied this frame (0 = the game's
+// own frame, 1 = full smoothing), eased in and out by UpdateSmoothingWanted.
+std::atomic<double> g_smooth_k{0.0};
+
 
 // One per-mesh submission. kind 0 = RenderMesh (dynamic entities: a = the
 // MeshContext, b = VertexProgramState, c = dynitem index+1). kind 1 =
@@ -228,33 +294,152 @@ void OnClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t 
   g_current_frame.push_back({3, key, 0, dyn});
 }
 
-// Precise guest frame pacing (see skate3_guest_fps_cap): called on the guest
-// render thread at the swap boundary. Absolute-schedule pacing (target +=
-// interval) so sleep jitter never accumulates; resyncs when the guest falls
-// more than one interval behind (loads, hitches).
-void PaceGuestFrame() {
-  double cap = REXCVAR_GET(skate3_guest_fps_cap);
-  if (REXCVAR_GET(skate3_guest_fps_cap_auto)) {
-    // Refresh-derived cap (see the cvar). Falls through to the explicit cap
-    // while the platform hasn't reported a refresh rate.
-    const double auto_cap = double(rex::ui::Window::AutoFrameCapHz(
-        rex::ui::Window::CachedDisplayRefreshHz()));
-    if (auto_cap > 0.0) {
-      cap = auto_cap;
+// The display's refresh grid in steady_clock nanoseconds: the period and any
+// one blank. Windows: DWM's composition timing (the primary display; the
+// caller checks the rate against the window's display), re-read every
+// ~0.5 s. The period is exact, so an older blank stays on the grid.
+struct VblankGrid {
+  int64_t period_ns = 0;
+  int64_t blank_ns = 0;
+};
+bool QueryVblankGrid(VblankGrid* out) {
+#if defined(_WIN32)
+  using Fn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+  static const Fn query = [] {
+    const HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    return dwm ? reinterpret_cast<Fn>(GetProcAddress(dwm, "DwmGetCompositionTimingInfo"))
+               : nullptr;
+  }();
+  static const int64_t qpc_hz = [] {
+    LARGE_INTEGER f;
+    return QueryPerformanceFrequency(&f) ? int64_t(f.QuadPart) : int64_t(0);
+  }();
+  static VblankGrid s_grid;
+  static std::chrono::steady_clock::time_point s_next_query{};
+  if (query == nullptr || qpc_hz <= 0) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= s_next_query) {
+    s_next_query = now + std::chrono::milliseconds(500);
+    DWM_TIMING_INFO info = {};
+    info.cbSize = sizeof(info);
+    // Same conversion as the MSVC steady_clock (QPC, epoch at 0).
+    const auto qpc_to_ns = [](uint64_t qpc) {
+      return int64_t(qpc / uint64_t(qpc_hz)) * 1'000'000'000 +
+             int64_t(qpc % uint64_t(qpc_hz)) * 1'000'000'000 / qpc_hz;
+    };
+    if (SUCCEEDED(query(nullptr, &info)) && info.qpcRefreshPeriod != 0 && info.qpcVBlank != 0) {
+      s_grid.period_ns = qpc_to_ns(info.qpcRefreshPeriod);
+      s_grid.blank_ns = qpc_to_ns(info.qpcVBlank);
+    } else {
+      s_grid = {};
     }
   }
-  static std::chrono::steady_clock::time_point s_next{};
+  *out = s_grid;
+  return s_grid.period_ns > 0;
+#else
+  (void)out;
+  return false;
+#endif
+}
+
+// Pacing state shared with OnFrameEnd (guest render thread): the scheduled
+// start of the frame being produced (0 = unpaced; see SetFrameClockNs).
+int64_t g_frame_beat_ns = 0;
+
+// Guest frame pacing (see skate3_guest_fps_cap): called on the guest render
+// thread right after the swap is issued, so the wait delays the start of the
+// next frame rather than a finished one. Absolute-schedule pacing (target +=
+// interval) so sleep jitter never accumulates; resyncs when the guest falls
+// more than one interval behind (loads, hitches). Returns the nanoseconds it
+// waited (the frame's headroom under the cap; 0 = the guest is the limit).
+//
+// Auto by presentation (rex::ui::Presenter::GetHostPresentSync):
+// - FIFO: no timer; the display paces guest frames through the presenter's
+//   backpressure.
+// - Mailbox (VRR / Tearing off): the refresh rate, phase-locked to the
+//   blanks: every frame should finish on the GPU
+//   skate3_guest_present_margin_ms before a blank (LastGuestFrameReady). A
+//   free-running timer at the refresh rate sits at an arbitrary phase; near a
+//   blank, frame-to-frame jitter becomes repeat + drop pairs (the periodic
+//   micro-hitch). Display-paced FIFO avoids that but queues frames (~2
+//   refreshes of added latency).
+// - Tearing / unknown: the VRR recipe (see skate3_guest_fps_cap_auto).
+uint64_t PaceGuestFrame() {
+  using Clock = std::chrono::steady_clock;
+  using rex::ui::Presenter;
+  double cap = REXCVAR_GET(skate3_guest_fps_cap);
+  VblankGrid grid;
+  bool synced = false;
+  double fifo_hz = 0.0;  // display-paced (FIFO): the refresh rate
+  if (REXCVAR_GET(skate3_guest_fps_cap_auto)) {
+    const double refresh_hz = rex::ui::Window::CachedDisplayRefreshHz();
+    switch (Presenter::GetHostPresentSync()) {
+      case Presenter::HostPresentSync::kFifo:
+        cap = 0.0;
+        fifo_hz = refresh_hz > 0.0 ? refresh_hz : 60.0;
+        break;
+      case Presenter::HostPresentSync::kMailbox:
+        if (refresh_hz > 0.0) {
+          cap = refresh_hz;
+          synced = QueryVblankGrid(&grid) &&
+                   std::abs(1e9 / double(grid.period_ns) - refresh_hz) < refresh_hz * 0.01;
+        }
+        break;
+      default: {
+        // Falls through to the explicit cap while the platform hasn't
+        // reported a refresh rate.
+        const double auto_cap = double(rex::ui::Window::AutoFrameCapHz(refresh_hz));
+        if (auto_cap > 0.0) {
+          cap = auto_cap;
+        }
+        break;
+      }
+    }
+  }
+  g_pace_locked_period_ns = synced ? grid.period_ns : 0;
+  g_paced_hz.store(synced ? 1e9 / double(grid.period_ns)
+                   : cap >= 1.0 ? cap
+                   : fifo_hz > 0.0 ? fifo_hz
+                                   : 1000.0,
+                   std::memory_order_relaxed);
+  static Clock::time_point s_next{};
+  static uint64_t s_ready_seq = 0;
+  g_frame_beat_ns = 0;
   if (cap < 1.0) {
     s_next = {};
-    return;
+    return 0;
   }
-  const auto interval =
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double>(1.0 / cap));
-  const auto now = std::chrono::steady_clock::now();
+  const Clock::duration interval =
+      synced ? std::chrono::duration_cast<Clock::duration>(
+                   std::chrono::nanoseconds(grid.period_ns))
+             : std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / cap));
+  const auto now = Clock::now();
   if (s_next.time_since_epoch().count() == 0 || now > s_next + interval) {
     s_next = now + interval;
-    return;
+    return 0;
+  }
+  if (synced) {
+    int64_t ready_ns = 0;
+    const uint64_t seq = Presenter::LastGuestFrameReady(&ready_ns);
+    if (seq != 0 && seq != s_ready_seq) {
+      s_ready_seq = seq;
+      const int64_t period = grid.period_ns;
+      int64_t phase = (ready_ns - grid.blank_ns) % period;  // since the last blank
+      if (phase < 0) {
+        phase += period;
+      }
+      const int64_t margin = int64_t(REXCVAR_GET(skate3_guest_present_margin_ms) * 1e6);
+      int64_t error = phase - (period - margin);  // > 0: later than the target
+      if (error < -period / 2) {
+        error += period;  // just past a blank: it missed that one
+      }
+      // An eighth of the error per frame, at most half a millisecond: rides
+      // out frame-to-frame noise while tracking the pipeline's drift.
+      s_next -= std::chrono::duration_cast<Clock::duration>(
+          std::chrono::nanoseconds(std::clamp<int64_t>(error / 8, -500'000, 500'000)));
+    }
   }
   // Coarse sleep to ~1.5 ms before the target, then spin for precision.
   while (true) {
@@ -268,11 +453,90 @@ void PaceGuestFrame() {
       std::this_thread::yield();
     }
   }
+  g_frame_beat_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(s_next.time_since_epoch()).count();
   s_next += interval;
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now() - now)
+                      .count());
+}
+
+// Motion smoothing on or off, once per guest frame (guest render thread). On
+// only while frames are shown faster than the game's 60 Hz simulation
+// (paced over ~66 Hz and measured: off below ~66 fps after 0.5 s, back on
+// above ~80 fps after 2 s), or with skate3_motion_smoothing_auto off. On a
+// 60 Hz display it stays off: every frame already gets exactly one simulation
+// step (skate3_sim_tick_lock), so the game's own camera and actors are drawn.
+// The strength k eases between 0 and 1 over time (~0.7 s on, ~2 s off: a few
+// percent of playback speed, never a jump).
+void UpdateSmoothingWanted(int64_t release_ns) {
+  static int64_t s_last = 0, s_since = 0;
+  static double s_interval = 0.0;
+  static bool s_fast = false;
+  static int s_logged = -1;
+  double dt_s = 0.0;
+  if (s_last != 0) {
+    const double dt = double(release_ns - s_last);
+    if (dt > 0.0 && dt < 1e9) {
+      s_interval = s_interval == 0.0 ? dt : s_interval * 0.9 + dt * 0.1;
+      dt_s = std::min(dt * 1e-9, 0.1);
+    }
+  }
+  s_last = release_ns;
+  const double measured_hz = s_interval > 0.0 ? 1e9 / s_interval : 0.0;
+  const double paced_hz = g_paced_hz.load(std::memory_order_relaxed);
+  if (paced_hz <= 66.0) {
+    s_fast = false;
+    s_since = release_ns;
+  } else if (s_fast ? measured_hz >= 66.0 : measured_hz <= 80.0) {
+    s_since = release_ns;  // still where it is
+  } else if (release_ns - s_since > (s_fast ? 500'000'000 : 2'000'000'000)) {
+    s_fast = !s_fast;
+    s_since = release_ns;
+  }
+  const bool on = !REXCVAR_GET(skate3_motion_smoothing_auto) || s_fast;
+  double k = g_smooth_k.load(std::memory_order_relaxed);
+  k = on ? std::min(1.0, k + 1.4 * dt_s) : std::max(0.0, k - 0.5 * dt_s);
+  g_smooth_k.store(k, std::memory_order_relaxed);
+  g_smoothing_wanted.store(on || k > 0.0, std::memory_order_relaxed);
+  if (int(on) != s_logged) {
+    s_logged = int(on);
+    if (on) {
+      REXLOG_INFO("motion-smoothing: on ({}; frames paced at {:.1f} Hz, measured {:.1f} fps)",
+                  s_fast ? "frames outpace the 60 Hz simulation" : "smoothing switches on",
+                  paced_hz, measured_hz);
+    } else {
+      REXLOG_INFO("motion-smoothing: off (the game's own camera and actors are drawn; frames "
+                  "paced at {:.1f} Hz)",
+                  paced_hz);
+    }
+  }
+}
+
+void OnSwapIssued() {
+  PaceGuestFrame();
+  g_locked_period_ns.store(g_pace_locked_period_ns, std::memory_order_relaxed);
+  const int64_t release = SteadyNowNs();
+  g_release_ns.store(release, std::memory_order_release);
+  UpdateSmoothingWanted(release);
+}
+
+void SleepUntilNs(int64_t target_ns) {
+  // Coarse sleep to ~1.5 ms before (0.5 ms timer resolution), then yield-spin.
+  for (;;) {
+    const int64_t remaining = target_ns - SteadyNowNs();
+    if (remaining <= 0) {
+      return;
+    }
+    if (remaining > 2'000'000) {
+      std::this_thread::sleep_for(std::chrono::nanoseconds(remaining - 1'500'000));
+    } else if (remaining > 50'000) {
+      std::this_thread::yield();
+    }
+  }
 }
 
 void OnFrameEnd(uint8_t* base) {
-  PaceGuestFrame();
   // EMULATED-mode guest frame breakdown (emulated gameplay once regressed
   // from 140 to 66 fps while native stayed at cap; the native-scene perf
   // line only prints while the native renderer is active, so emulated
@@ -303,6 +567,25 @@ void OnFrameEnd(uint8_t* base) {
   const size_t mesh_count = g_current_frame.size();
 
   const auto bd_build0 = Clock::now();
+  // Even camera re-timing: the build runs a variable time into each frame
+  // (the guest's render work), so give it the paced frame's beat plus the
+  // average beat-to-build offset instead of its own start time.
+  {
+    static double s_build_offset_ns = 0.0;
+    int64_t frame_clock_ns = 0;
+    if (g_frame_beat_ns != 0) {
+      const double offset = double(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(bd_build0.time_since_epoch())
+              .count() -
+          g_frame_beat_ns);
+      if (offset >= 0.0 && offset < 100e6) {
+        s_build_offset_ns =
+            s_build_offset_ns == 0.0 ? offset : s_build_offset_ns * 0.95 + offset * 0.05;
+        frame_clock_ns = g_frame_beat_ns + int64_t(s_build_offset_ns);
+      }
+    }
+    skate3::native_scene::SetFrameClockNs(frame_clock_ns);
+  }
   skate3::native_scene::BuildFrameScene(base, g_current_frame.data(),
                                         g_current_frame.size());
   skate3::benchmark::OnGuestFrame(g_frame_index, mesh_count,
@@ -369,6 +652,82 @@ void OnFrameEnd(uint8_t* base) {
 
 }  // namespace
 
+bool MotionSmoothingWanted() {
+  return g_smoothing_wanted.load(std::memory_order_relaxed);
+}
+
+double MotionSmoothingScale() {
+  return g_smooth_k.load(std::memory_order_relaxed);
+}
+
+
+// The game's simulation tick loop (sub_82966930, on its own thread): each
+// pass waits on a one-shot timer, ticks the simulation (one 60 Hz step, run
+// by worker threads, finished ~5 ms later) and sets the timer again for one
+// period minus its average oversleep over the last 60 ticks. The render
+// thread picks up the latest finished step when a frame starts, so a step
+// finishing within a moment of a frame start decides between that frame and
+// the next. On PC the timer lands on the 0.5 ms timer grid and the ticks
+// drift against the display-locked frames (ticks of 16.0/16.5/17.0 ms,
+// steps finishing at the frame start for seconds at a time, then 0/2-step
+// frames). This replaces the wait: ticks keep the game's period (game speed)
+// and are pulled, at most 1 ms per tick, to skate3_sim_tick_lead_ms before a
+// frame start while the pacing is locked to a display at a multiple of the
+// tick rate; otherwise they are only made precise.
+void SimTickWait(int64_t period_100ns) {
+  // The tick decides when the world moves: it must wake on time even when the
+  // CPU is saturated (under load at the game's own priority the wake was
+  // 2-20 ms late). It sleeps nearly all the time.
+  static thread_local bool t_raised = false;
+  if (!t_raised) {
+    t_raised = true;
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+  }
+  static int64_t s_last = 0;
+  static int s_state = -1;  // -1 unknown, 0 free, 1 locked
+  int64_t period = 16'666'667;
+  if (period_100ns >= 40'000 && period_100ns <= 1'000'000) {
+    period = period_100ns * 100;
+  }
+  const int64_t now = SteadyNowNs();
+  const int64_t nominal = s_last != 0 ? s_last + period : now + period;
+  int64_t next = nominal;
+  bool locked = false;
+  const int64_t frame = g_locked_period_ns.load(std::memory_order_relaxed);
+  const int64_t release = g_release_ns.load(std::memory_order_acquire);
+  if (frame > 0 && release > 0 && now - release < 4 * frame) {
+    const double ratio = double(period) / double(frame);
+    const double whole = std::round(ratio);
+    if (whole >= 1.0 && whole <= 4.0 && std::abs(ratio - whole) < 0.005 * whole) {
+      const int64_t lead = int64_t(REXCVAR_GET(skate3_sim_tick_lead_ms) * 1e6);
+      const int64_t anchor = release - lead;
+      const int64_t n = std::llround(double(nominal - anchor) / double(frame));
+      const int64_t pull = anchor + n * frame - nominal;  // within half a frame
+      const int64_t step = std::clamp<int64_t>(pull / 2, -1'000'000, 1'000'000);
+      next = nominal + step;
+      locked = true;
+    }
+  }
+  if (now - next > 3 * period) {
+    next = now;  // a long stall (loading, pause): start again rather than burst
+  }
+  SleepUntilNs(next);
+  s_last = next;
+  if (int(locked) != s_state) {
+    s_state = int(locked);
+    if (locked) {
+      REXLOG_INFO("sim-tick: locked to the display ({:.3f} ms frames, ticks {:.3f} ms, "
+                  "{:.1f} ms before each frame)", double(frame) / 1e6, double(period) / 1e6,
+                  REXCVAR_GET(skate3_sim_tick_lead_ms));
+    } else {
+      REXLOG_INFO("sim-tick: not locked to the display; precise {:.3f} ms ticks",
+                  double(period) / 1e6);
+    }
+  }
+}
+
 void Install() {
   if (!Enabled()) {
     return;
@@ -433,12 +792,49 @@ extern "C" REX_FUNC(sub_827FAF50) {
 }
 
 
-// Guest D3D Swap: frame boundary.
+// Guest D3D Swap: frame boundary. The frame goes out first; pacing then
+// delays the start of the next one (see PaceGuestFrame).
 extern "C" REX_FUNC(sub_82B82E08) {
-  if (skate3::native_render::Enabled()) {
+  const bool native = skate3::native_render::Enabled();
+  if (native) {
     skate3::native_render::OnFrameEnd(base);
   }
   __imp__sub_82B82E08(ctx, base);
+  if (native) {
+    skate3::native_render::OnSwapIssued();
+  }
+}
+
+// The game's simulation tick loop thread (see SimTickWait): r3 = the loop
+// object (+8 timer handle, +24 period in 100 ns units). The function only
+// returns when the loop is stopped.
+namespace {
+thread_local uint32_t t_sim_tick_loop = 0;
+}
+
+extern "C" REX_FUNC(sub_82966930) {
+  t_sim_tick_loop = ctx.r3.u32;
+  REXLOG_INFO("sim-tick: simulation tick loop started (object {:08X})", ctx.r3.u32);
+  __imp__sub_82966930(ctx, base);
+  t_sim_tick_loop = 0;
+}
+
+// WaitForSingleObject(handle, ms), 232 callers. On the tick loop's thread,
+// its wait on the tick timer is replaced (skate3_sim_tick_lock).
+extern "C" REX_FUNC(sub_82EDFEC0) {
+  const uint32_t loop = t_sim_tick_loop;
+  if (loop != 0 && REXCVAR_GET(skate3_sim_tick_lock)) {
+    uint32_t timer = 0;
+    uint64_t period = 0;
+    if (skate3::native_scene::GuestTryCopy(&timer, REX_RAW_ADDR(loop + 8), sizeof(timer)) &&
+        __builtin_bswap32(timer) == ctx.r3.u32 &&
+        skate3::native_scene::GuestTryCopy(&period, REX_RAW_ADDR(loop + 24), sizeof(period))) {
+      skate3::native_render::SimTickWait(int64_t(__builtin_bswap64(period)));
+      ctx.r3.u64 = 0;  // WAIT_OBJECT_0
+      return;
+    }
+  }
+  __imp__sub_82EDFEC0(ctx, base);
 }
 
 // cProcessArenaAsset::RegisterTexture(cAssetList*, cAssetID,
