@@ -46,6 +46,7 @@
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
 #include "native/skate3_native_sheet_twins.h"
+#include "native/wide_fill.h"
 // Offline-compiled SPIR-V for the native shaders (compiled from the HLSL
 // sources with DXC): the Vulkan RHI backend consumes these blobs; the D3D12
 // backend runtime-compiles the embedded HLSL as before.
@@ -132,6 +133,7 @@ REXCVAR_DECLARE(bool, skate3_native_render_scene_transparents);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_world_v2);
 REXCVAR_DECLARE(double, skate3_menu_blur_sigma);
 REXCVAR_DECLARE(double, skate3_native_render_scene_2d_sharp);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_2d_wide_fills);
 REXCVAR_DECLARE(double, skate3_native_render_scene_bloom_intensity);
 REXCVAR_DECLARE(double, skate3_native_render_scene_bloom_knee);
 REXCVAR_DECLARE(double, skate3_native_render_scene_bloom_threshold);
@@ -11982,12 +11984,34 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         std::memcpy(constants, d.consts, sizeof(d.consts));
         // Wide output: scale the staged projection's clip.x row (the VS
         // computes clip.x = dot(wp, c0)) so the 16:9-authored stream lands
-        // centered (see wide_2d_scale).
-        if (wide_2d_scale != 1.0f) {
-          constants[0] *= wide_2d_scale;
-          constants[1] *= wide_2d_scale;
-          constants[2] *= wide_2d_scale;
-          constants[3] *= wide_2d_scale;
+        // centered (see wide_2d_scale). Full-screen fills (loading-screen
+        // black, fades) keep the unscaled row and so cover the whole output;
+        // centered, they left the live world visible on both sides. Video
+        // quads are excluded: the game stages black on those too.
+        float draw_2d_scale = wide_2d_scale;
+        if (wide_2d_scale != 1.0f && yuv == nullptr &&
+            REXCVAR_GET(skate3_native_render_scene_2d_wide_fills)) {
+          const bool untextured =
+              d.src_stride == 16 || (d.src_stride == 20 && (d.flags & 0x10u) == 0);
+          if (IsFullscreenFill2d(d.verts.data(), d.count, d.prim == 5, untextured,
+                                 d.consts)) {
+            draw_2d_scale = 1.0f;
+            static std::atomic<uint32_t> s_wide_fill_logs{0};
+            if (s_wide_fill_logs.load(std::memory_order_relaxed) < 8 &&
+                s_wide_fill_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+              REXLOG_INFO(
+                  "native-scene: full-screen 2D fill widened to the output "
+                  "(flags={:02x} src_stride={} c8=({:.2f},{:.2f},{:.2f},{:.2f}))",
+                  d.flags, d.src_stride, d.consts[32], d.consts[33], d.consts[34],
+                  d.consts[35]);
+            }
+          }
+        }
+        if (draw_2d_scale != 1.0f) {
+          constants[0] *= draw_2d_scale;
+          constants[1] *= draw_2d_scale;
+          constants[2] *= draw_2d_scale;
+          constants[3] *= draw_2d_scale;
         }
         // 2D ortho draws have no translation row in the projection (c3 ==
         // (0,0,0,1)); perspective view-proj rows do. Half-pixel applies to
@@ -12006,7 +12030,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         // half_pixel_offset reversal); the old up-left OUTPUT-pixel nudge
         // staged here left a see-through sliver along the bottom/right of
         // edge-to-edge loading quads.
-        constants[38] = wide_2d_scale != 1.0f ? wide_2d_scale : 0.0f;
+        constants[38] = draw_2d_scale != 1.0f ? draw_2d_scale : 0.0f;
         constants[39] = 0.0f;
         cmd->SetRootConstants(0, 40, constants, 0);
         cmd->SetTexture(1, srv_view);
