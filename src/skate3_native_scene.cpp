@@ -911,6 +911,12 @@ REXCVAR_DEFINE_INT32(
     "from async eligibility entirely.")
     .range(0, 1 << 24)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_2d_wide_fills, true, "Skate 3",
+                    "Ultrawide: stretch full-screen 2D fills (the black behind "
+                    "loading screens, fades, menu dims) over the whole output. Off "
+                    "= keep them in the centered 16:9 band like the rest of the "
+                    "2D/HUD, which leaves the live world visible at the sides.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(skate3_native_render_scene_2d_sharp, 0.0, "Skate 3",
                       "Sharp-magnification amount for the 2D/HUD overlay (0 = plain "
                       "bilinear, up to 2). Much of the APT (Flash) HUD samples "
