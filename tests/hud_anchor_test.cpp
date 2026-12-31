@@ -49,5 +49,44 @@ int main() {
   a = AssignHudAnchors({B(-300, 0, -10, 50), B(1290, 0, 1500, 50)});
   assert((a == std::vector<HudAnchor>{L, R}));
   assert(AssignHudAnchors({}).empty());
+
+  // From a play session: a centered panel opening 17 px from the clock.
+  const HudBounds clock = B(74, 514, 254, 694), panel = B(271, 152, 1001, 566);
+  assert((AssignHudAnchors({clock, panel}) == std::vector<HudAnchor>{L, C}));
+  // The same panel as a cap/middle/cap strip.
+  a = AssignHudAnchors({clock, B(271, 152, 303, 566), B(303, 152, 969, 566), B(969, 152, 1001, 566)});
+  assert((a == std::vector<HudAnchor>{L, C, C, C}));
+
+  // A shape sweeping over resting HUD leaves it and its moving needle alone.
+  constexpr int64_t ms = 1'000'000;
+  const HudBounds map = B(1063, 46, 1191, 174), shape = B(100, 60, 1180, 600);
+  HudAnchorTracker t;
+  for (int f = 0; f < 200; ++f) {
+    const float w = float(f % 30);
+    const auto r = t.Update({map, B(1100 + w, 90, 1120 + w, 130)}, f * 16 * ms);
+    assert(r[0] == R && r[1] == R);
+  }
+  for (int f = 200; f < 400; ++f) {
+    const float w = float(f % 30);
+    const auto r = t.Update({map, B(1100 + w, 90, 1120 + w, 130), shape}, f * 16 * ms);
+    assert(r[0] == R && r[1] == R && r[2] == C);
+  }
+  // A popup opens: the HUD behind it stays, the popup's own parts are centered
+  // and leave no history behind.
+  for (int f = 400; f < 600; ++f) {
+    const auto r = t.Update({map, B(60, 100, 90, 130)}, f * 16 * ms, false);
+    assert(r[0] == R && r[1] == C);
+  }
+  assert(t.Update({map, B(60, 100, 90, 130)}, 600 * 16 * ms)[1] == L);
+  // Once gone for a while it is placed afresh.
+  assert(t.Update({map, shape}, 10'000 * ms)[0] == C);
+  // A wrong first guess is corrected after the debounce.
+  t.Reset();
+  assert(t.Update({B(271, 152, 303, 566)}, 0)[0] == L);
+  std::vector<HudAnchor> r;
+  for (int f = 1; f < 60; ++f) {
+    r = t.Update({B(271, 152, 303, 566), B(303, 152, 1001, 566)}, f * 16 * ms);
+  }
+  assert(r[0] == C && r[1] == C);
   std::cout << "hud_anchor_test: ok\n";
 }

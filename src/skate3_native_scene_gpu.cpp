@@ -12131,10 +12131,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         return fallback_state == 1 ? fallback_slots : nullptr;
       };
       // Edge-anchored HUD (skate3_ultrawide_hud_edges). ui_blur marks a popup
-      // over gameplay: everything stays centered with it.
+      // over gameplay: its parts are centered, like every menu.
       std::vector<HudAnchor> hud_anchors;
-      if (wide_2d_scale != 1.0f && REXCVAR_GET(skate3_ultrawide_hud_edges) &&
-          scene.ui_blur <= 0.0f && GameplayHudActive()) {
+      static HudAnchorTracker s_hud_tracker;  // render thread only
+      if (wide_2d_scale != 1.0f && REXCVAR_GET(skate3_ultrawide_hud_edges)) {
+        const bool gameplay = scene.ui_blur <= 0.0f && GameplayHudActive();
         std::vector<HudBounds> bounds(scene_2d.size());
         for (size_t i = 0; i < scene_2d.size(); ++i) {
           const Draw2d& d = scene_2d[i];
@@ -12142,11 +12143,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
             bounds[i] = MeasureHudDraw(d.verts.data(), d.count, d.consts);
           }
         }
-        hud_anchors = AssignHudAnchors(bounds);
+        const int64_t hud_now_ns = twod_t0.time_since_epoch() / std::chrono::nanoseconds(1);
+        hud_anchors = s_hud_tracker.Update(bounds, hud_now_ns, gameplay);
         // Layout trace for misplaced elements: one dump per second at most.
         static int64_t s_hud_log_ns = 0;
-        const int64_t hud_now_ns = twod_t0.time_since_epoch() / std::chrono::nanoseconds(1);
-        if (hud_now_ns - s_hud_log_ns > 1'000'000'000) {
+        if (gameplay && hud_now_ns - s_hud_log_ns > 1'000'000'000) {
           s_hud_log_ns = hud_now_ns;
           for (size_t i = 0; i < bounds.size(); ++i) {
             if (bounds[i].movable) {
@@ -12159,6 +12160,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
             }
           }
         }
+      } else {
+        s_hud_tracker.Reset();
       }
       bool movie_drawn = false;
       for (const Draw2d& d : scene_2d) {
