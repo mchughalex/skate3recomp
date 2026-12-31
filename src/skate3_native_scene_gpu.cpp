@@ -43,6 +43,7 @@
 #include "native/character_fade.h"
 #include "native/skate3_native_entity.h"
 #include "native/skate3_native_guest_read.h"
+#include "native/hud_anchor.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
 #include "native/skate3_native_sheet_twins.h"
@@ -132,6 +133,7 @@ REXCVAR_DECLARE(bool, skate3_native_render_scene_transparents);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_world_v2);
 REXCVAR_DECLARE(double, skate3_menu_blur_sigma);
 REXCVAR_DECLARE(double, skate3_native_render_scene_2d_sharp);
+REXCVAR_DECLARE(bool, skate3_ultrawide_hud_edges);
 REXCVAR_DECLARE(double, skate3_native_render_scene_bloom_intensity);
 REXCVAR_DECLARE(double, skate3_native_render_scene_bloom_knee);
 REXCVAR_DECLARE(double, skate3_native_render_scene_bloom_threshold);
@@ -5446,6 +5448,24 @@ bool PortraitMenuActive() {
 
   return screen == kTeamScreen || screen == kNewTeamScreen ||
          screen == kImportScreen;
+}
+
+// True only while the player is skating with no frontend screen on top: the
+// FE push-state stack is exactly [0] (pause, map, replay editor and the other
+// screens each push an id). Unreadable state = false, so the edge HUD falls
+// back to the centered layout.
+bool GameplayHudActive() {
+  constexpr uint32_t kFrontEndManagerPtr = 0x830CFE14;
+  constexpr uint32_t kStackEntrySize = 20;
+  uint8_t* base = g_guest_base.load(std::memory_order_relaxed);
+  uint32_t mgr = 0, beg = 0, end = 0, screen = 0;
+  return base != nullptr &&
+         rex::kernel::guest_presence::GameplayContextValue() != 0 &&
+         GuestTryLoadU32(base, kFrontEndManagerPtr, &mgr) && mgr != 0 &&
+         GuestTryLoadU32(base, mgr + 0x210, &beg) &&
+         GuestTryLoadU32(base, mgr + 0x214, &end) &&
+         end - beg == kStackEntrySize && GuestTryLoadU32(base, beg, &screen) &&
+         screen == 0;
 }
 
 void UpdatePortraitReadback() {
@@ -11955,8 +11975,10 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       // yuv != nullptr redirects this draw to the FMV combine: pso_yuv2d
       // with the three movie plane views on params 1/2/5 (t0/t1/t4), the
       // quad's own geometry/transform (so windowed movies place exactly).
+      // hud_shift: extra clip-space X offset (edge-anchored HUD groups).
       const auto emit_draw = [&](const Draw2d& d,
-                                 nrhi::TextureView* const* yuv = nullptr) {
+                                 nrhi::TextureView* const* yuv = nullptr,
+                                 float hud_shift = 0.0f) {
         const uint32_t bytes = uint32_t(d.verts.size());
         if (bytes == 0 || d.stride != 28) {
           return;
@@ -11989,6 +12011,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           constants[2] *= wide_2d_scale;
           constants[3] *= wide_2d_scale;
         }
+        constants[3] += hud_shift;  // ortho draws only, so w == 1
         // 2D ortho draws have no translation row in the projection (c3 ==
         // (0,0,0,1)); perspective view-proj rows do. Half-pixel applies to
         // the former only.
@@ -12006,7 +12029,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         // half_pixel_offset reversal); the old up-left OUTPUT-pixel nudge
         // staged here left a see-through sliver along the bottom/right of
         // edge-to-edge loading quads.
-        constants[38] = wide_2d_scale != 1.0f ? wide_2d_scale : 0.0f;
+        // A shifted group's band edge IS the output edge.
+        constants[38] =
+            wide_2d_scale != 1.0f && hud_shift == 0.0f ? wide_2d_scale : 0.0f;
         constants[39] = 0.0f;
         cmd->SetRootConstants(0, 40, constants, 0);
         cmd->SetTexture(1, srv_view);
@@ -12105,6 +12130,39 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         }
         return fallback_state == 1 ? fallback_slots : nullptr;
       };
+      // Edge-anchored HUD (skate3_ultrawide_hud_edges). ui_blur marks a popup
+      // over gameplay: its parts are centered, like every menu.
+      std::vector<HudAnchor> hud_anchors;
+      static HudAnchorTracker s_hud_tracker;  // render thread only
+      if (wide_2d_scale != 1.0f && REXCVAR_GET(skate3_ultrawide_hud_edges)) {
+        const bool gameplay = scene.ui_blur <= 0.0f && GameplayHudActive();
+        std::vector<HudBounds> bounds(scene_2d.size());
+        for (size_t i = 0; i < scene_2d.size(); ++i) {
+          const Draw2d& d = scene_2d[i];
+          if (d.stride == 28 && (d.flags & 0x2u) == 0 && !yuv_triple(d)) {
+            bounds[i] = MeasureHudDraw(d.verts.data(), d.count, d.consts);
+          }
+        }
+        const int64_t hud_now_ns = twod_t0.time_since_epoch() / std::chrono::nanoseconds(1);
+        hud_anchors = s_hud_tracker.Update(bounds, hud_now_ns, gameplay);
+        // Layout trace for misplaced elements: one dump per second at most.
+        static int64_t s_hud_log_ns = 0;
+        if (gameplay && hud_now_ns - s_hud_log_ns > 1'000'000'000) {
+          s_hud_log_ns = hud_now_ns;
+          for (size_t i = 0; i < bounds.size(); ++i) {
+            if (bounds[i].movable) {
+              REXLOG_DEBUG(
+                  "native-scene: hud-edges #{} anchor={} bbox=({:.0f},{:.0f})-({:.0f},{:.0f}) "
+                  "flags={:02x} tex={:08x} a={:.2f}",
+                  i, int(hud_anchors[i]), bounds[i].x0, bounds[i].y0, bounds[i].x1,
+                  bounds[i].y1, scene_2d[i].flags, scene_2d[i].fetch[1],
+                  scene_2d[i].consts[35]);
+            }
+          }
+        }
+      } else {
+        s_hud_tracker.Reset();
+      }
       bool movie_drawn = false;
       for (const Draw2d& d : scene_2d) {
         nrhi::TextureView* const* yuv = nullptr;
@@ -12200,7 +12258,12 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           }
           continue;
         }
-        emit_draw(d, yuv);
+        const size_t draw_index = size_t(&d - scene_2d.data());
+        const float hud_shift =
+            draw_index < hud_anchors.size()
+                ? float(int(hud_anchors[draw_index])) * (1.0f - wide_2d_scale)
+                : 0.0f;
+        emit_draw(d, yuv, hud_shift);
         movie_drawn |= yuv != nullptr;
       }
       if (movie_drawn) {
